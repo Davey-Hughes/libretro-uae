@@ -31,6 +31,7 @@
 #include "flashrom.h"
 #include "savestate.h"
 #include "devices.h"
+#include "filesys.h"
 
 #define CUBO_DEBUG 1
 
@@ -454,6 +455,8 @@ int is_arcadia_rom (const TCHAR *path)
 static void nvram_write (void)
 {
 	TCHAR path[MAX_DPATH];
+	if (filesys_host_writes_blocked())
+		return;
 	cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
 	struct zfile *f = zfile_fopen (path, _T("rb+"), ZFD_NORMAL);
 	if (!f) {
@@ -615,6 +618,8 @@ static uae_u8 picmatic_io, picmatic_ply;
 static void alg_nvram_write (void)
 {
 	TCHAR path[MAX_DPATH];
+	if (filesys_host_writes_blocked())
+		return;
 	cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
 	struct zfile *f = zfile_fopen (path, _T("rb+"), ZFD_NORMAL);
 	if (!f) {

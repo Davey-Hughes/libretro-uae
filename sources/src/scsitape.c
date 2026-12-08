@@ -152,7 +152,7 @@ static void tape_write_filemark(struct scsi_data_tape *tape)
 {
 	TCHAR path[MAX_DPATH];
 
-	if (!tape->realdir)
+	if (!tape->realdir || filesys_host_writes_blocked())
 		return;
 	_stprintf(path, _T("%s%s%s"), tape->tape_dir, FSDB_DIR_SEPARATOR_S, TAPE_INDEX);
 	struct zfile *zf = zfile_fopen_2x(path, _T("a+b"));
@@ -185,7 +185,7 @@ static void tape_rewind (struct scsi_data_tape *tape)
 static void erase (struct scsi_data_tape *tape)
 {
 	struct my_opendir_s *od;
-	if (!tape->realdir)
+	if (!tape->realdir || filesys_host_writes_blocked())
 		return;
 	tape->pending_filemark = false;
 	tape_rewind (tape);
@@ -355,7 +355,7 @@ static int tape_write (struct scsi_data_tape *tape, uae_u8 *scsi_data, int len)
 	TCHAR path[MAX_DPATH], numname[30];
 	int exists;
 
-	if (!tape->realdir)
+	if (!tape->realdir || filesys_host_writes_blocked())
 		return -1;
 	_stprintf (numname, _T("%05d.tape"), tape->file_number);
 	_stprintf (path, _T("%s%s%s"), tape->tape_dir, FSDB_DIR_SEPARATOR_S, numname);
@@ -442,7 +442,7 @@ int scsi_tape_emulate (struct scsi_data_tape *tape, uae_u8 *cmdbuf, int scsi_cmd
 			goto notape;
 		if (tape->unloaded)
 			goto unloaded;
-		if (tape->wp)
+		if (tape->wp || filesys_host_writes_blocked())
 			goto writeprot;
 		erase (tape);
 		tape_rewind (tape);
@@ -533,7 +533,7 @@ int scsi_tape_emulate (struct scsi_data_tape *tape, uae_u8 *cmdbuf, int scsi_cmd
 			goto notape;
 		if (tape->unloaded)
 			goto unloaded;
-		if (tape->wp)
+		if (tape->wp || filesys_host_writes_blocked())
 			goto writeprot;
 		// sanity check
 		if (len > 256) {
@@ -562,7 +562,7 @@ int scsi_tape_emulate (struct scsi_data_tape *tape, uae_u8 *cmdbuf, int scsi_cmd
 			goto notape;
 		if (tape->unloaded)
 			goto unloaded;
-		if (tape->wp)
+		if (tape->wp || filesys_host_writes_blocked())
 			goto writeprot;
 		if (len && tape->beom < 1)
 			tape->beom = 1;
@@ -658,7 +658,7 @@ int scsi_tape_emulate (struct scsi_data_tape *tape, uae_u8 *cmdbuf, int scsi_cmd
 			totalsize = 4 - 1;
 			maxlen = cmdbuf[4];
 			p[1] = 0;
-			p[2] = tape->wp ? 0x80 : 0;
+			p[2] = (tape->wp || filesys_host_writes_blocked()) ? 0x80 : 0;
 			p[3] = 0;
 			p += 4;
 		}

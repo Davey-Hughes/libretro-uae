@@ -656,7 +656,7 @@ int hdf_open_2 (struct hardfiledata *hfd, const TCHAR *pname)
 	if (ext && !_tcsicmp (ext, _T(".chd"))) {
 		bool chd_readonly = false;
 		struct zfile *zf = NULL;
-		if (!hfd->ci.readonly)
+		if (!hdf_is_readonly(hfd))
 			zf = zfile_fopen (nametmp, _T("rb+"));
 		if (!zf) {
 			chd_readonly = true;
@@ -686,11 +686,11 @@ int hdf_open_2 (struct hardfiledata *hfd, const TCHAR *pname)
 				hfd->hfd_type = HFD_CHD_HD;
 				hfd->chd_handle = chdf;
 			}
-			if (chd_readonly)
+			if (chd_readonly && !filesys_host_writes_blocked())
 				hfd->ci.readonly = true;
 			hfd->virtsize = cf->logical_bytes();
 			hfd->handle_valid = -1;
-			write_log(_T("CHD '%s' mounted as %s, %s.\n"), filepath, chdf ? _T("HD") : _T("OTHER"), hfd->ci.readonly ? _T("read only") : _T("read/write"));
+			write_log(_T("CHD '%s' mounted as %s, %s.\n"), filepath, chdf ? _T("HD") : _T("OTHER"), hdf_is_readonly(hfd) ? _T("read only") : _T("read/write"));
 			return 1;
 		}
 	}
@@ -1150,6 +1150,11 @@ static int hdf_read2(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int
 
 static int hdf_write2(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int len, uae_u32 *error)
 {
+	if (filesys_host_writes_blocked()) {
+		if (error)
+			*error = 28; /* write protect */
+		return 0;
+	}
 	if (len > INT_MAX)
 		return 0;
 	int ret = 0, extra = 0;
@@ -1425,7 +1430,7 @@ static int checkbounds (struct hardfiledata *hfd, uae_u64 offset, uae_u64 len, i
 
 static bool is_writeprotected(struct hardfiledata *hfd)
 {
-	return hfd->ci.readonly || hfd->dangerous || currprefs.harddrive_read_only;
+	return hdf_is_readonly(hfd) || hfd->dangerous || currprefs.harddrive_read_only;
 }
 
 static int nodisk (struct hardfiledata *hfd)

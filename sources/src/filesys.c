@@ -1731,6 +1731,12 @@ static struct fs_filehandle *fs_openfile (Unit *u, a_inode *aino, int flags)
 		if (fsf->zf)
 			return fsf;
 	} else if (fsf->fstype == FS_DIRECTORY) {
+		if (filesys_host_writes_blocked()
+			&& (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND))) {
+			errno = EROFS;
+			xfree (fsf);
+			return NULL;
+		}
 		fsf->of = my_open (aino->nname, flags);
 		if (fsf->of)
 			return fsf;
@@ -3465,7 +3471,8 @@ static uae_u32 REGPARAM2 startup_handler(TrapContext *ctx)
 
 static bool is_writeprotected(Unit *unit)
 {
-	return unit->ui.readonly || unit->ui.locked || currprefs.harddrive_read_only;
+	return filesys_host_writes_blocked()
+		|| unit->ui.readonly || unit->ui.locked || currprefs.harddrive_read_only;
 }
 
 static void	do_info(TrapContext *ctx, Unit *unit, dpacket *packet, uaecptr info, bool disk_info)
@@ -5402,7 +5409,8 @@ static void	action_end(TrapContext *ctx, Unit *unit, dpacket *packet)
 	if (k != 0) {
 		if (k->notifyactive) {
 			notify_check(ctx, unit, k->aino);
-			updatedirtime (k->aino, 1);
+			if (!filesys_host_writes_blocked())
+				updatedirtime (k->aino, 1);
 		}
 		if (k->aino->elock)
 			k->aino->elock = 0;
@@ -6007,7 +6015,7 @@ static void	action_set_file_size(TrapContext *ctx, Unit *unit, dpacket *packet)
 		PUT_PCK_RES2 (packet, ERROR_OBJECT_NOT_AROUND);
 		return;
 	}
-	if (k->aino->vfso) {
+	if (filesys_host_writes_blocked() || k->aino->vfso) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -6568,6 +6576,11 @@ static void action_change_file_size64(TrapContext *ctx, Unit *unit, dpacket *pac
 		PUT_PCK64_RES2 (packet, ERROR_OBJECT_NOT_AROUND);
 		return;
 	}
+	if (filesys_host_writes_blocked()) {
+		PUT_PCK64_RES1 (packet, DOS_FALSE);
+		PUT_PCK64_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
+		return;
+	}
 
 	gui_flicker_led (UNIT_LED(unit), unit->unit, 1);
 	k->notifyactive = 1;
@@ -6659,6 +6672,11 @@ static void action_set_file_size64(TrapContext *ctx, Unit *unit, dpacket *packet
 	if (k == 0) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_OBJECT_NOT_AROUND);
+		return;
+	}
+	if (filesys_host_writes_blocked()) {
+		PUT_PCK_RES1 (packet, DOS_FALSE);
+		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
 	}
 
@@ -9827,6 +9845,10 @@ static uae_u8 *restore_key (UnitInfo *ui, Unit *u, uae_u8 *src)
 	openmode = ((k->dosmode & A_FIBF_READ) == 0 ? O_WRONLY
 		: (k->dosmode & A_FIBF_WRITE) == 0 ? O_RDONLY
 		: O_RDWR);
+	if (openmode == O_RDWR && filesys_host_writes_blocked()) {
+		k->dosmode &= ~A_FIBF_WRITE;
+		openmode = O_RDONLY;
+	}
 	if (log_filesys)
 		write_log (_T("FS: open file '%s' ('%s'), pos=%llu\n"), p, pn, k->file_pos);
 	a = get_aino (u, &u->rootnode, p, &err);
@@ -9851,8 +9873,10 @@ static uae_u8 *restore_key (UnitInfo *ui, Unit *u, uae_u8 *src)
 #else
 		if (!my_existsfile (pn)) {
 #endif
-			write_log (_T("*** FS: Open file '%s' is missing, creating dummy file!\n"), p);
-			if (savedsize < 10 * 1024 * 1024) {
+			if (filesys_host_writes_blocked()) {
+				write_log (_T("*** FS: Open file '%s' is missing on read-only host mount!\n"), p);
+			} else if (savedsize < 10 * 1024 * 1024) {
+				write_log (_T("*** FS: Open file '%s' is missing, creating dummy file!\n"), p);
 				k->fd = fs_openfile (u, a, openmode | O_CREAT |O_BINARY);
 				if (k->fd) {
 					uae_u8 *buf = xcalloc (uae_u8, 10000);

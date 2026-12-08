@@ -43,6 +43,7 @@
 #include "dongle.h"
 #include "inputrecord.h"
 #include "uae/ppc.h"
+#include "filesys.h"
 #include "rommgr.h"
 #include "scsi.h"
 #include "rtc.h"
@@ -2730,7 +2731,7 @@ static uae_u8 getclockreg(int addr, struct tm *ct)
 
 static void write_battclock(void)
 {
-	if (!currprefs.rtcfile[0] || currprefs.cs_rtc == 0)
+	if (!currprefs.rtcfile[0] || currprefs.cs_rtc == 0 || filesys_host_writes_blocked())
 		return;
 	TCHAR path[MAX_DPATH];
 	cfgfile_resolve_path_out_load(currprefs.rtcfile, path, MAX_DPATH, PATH_ROM);

@@ -13,6 +13,7 @@
 
 #include "uae.h"
 #include "fsdb.h"
+#include "filesys.h"
 
 /* these are deadly (but I think allowed on the Amiga): */
 #define NUM_EVILCHARS 9
@@ -238,6 +239,9 @@ int fsdb_set_file_attrs (a_inode *aino)
     int mask = aino->amigaos_mode;
     int mode;
 
+    if (filesys_host_writes_blocked())
+	return ERROR_DISK_WRITE_PROTECTED;
+
     if (stat (aino->nname, &statbuf) == -1)
 	return ERROR_OBJECT_NOT_AROUND;
 
@@ -259,7 +263,8 @@ int fsdb_set_file_attrs (a_inode *aino)
 	else
 	    mode |= S_IXUSR;
 
-	chmod (aino->nname, mode);
+	if (mode != (int)statbuf.st_mode)
+	    chmod (aino->nname, mode);
     }
 
     aino->amigaos_mode = mask;

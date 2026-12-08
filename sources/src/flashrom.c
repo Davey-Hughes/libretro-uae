@@ -14,6 +14,7 @@
 #include "options.h"
 #include "zfile.h"
 #include "flashrom.h"
+#include "filesys.h"
 #include "memory.h"
 #include "newcpu.h"
 #include "debug.h"
@@ -324,7 +325,7 @@ typedef struct bitbang_i2c_interface {
 
 static void nvram_write (struct bitbang_i2c_interface *i2c, int offset, int len)
 {
-	if (i2c->zf) {
+	if (i2c->zf && !filesys_host_writes_blocked()) {
 		zfile_fseek(i2c->zf, offset, SEEK_SET);
 		zfile_fwrite(i2c->memory + offset, len, 1, i2c->zf);
 	}
@@ -657,7 +658,7 @@ void flash_free(void *fdv)
 	struct flashrom_data *fd = (struct flashrom_data*)fdv;
 	if (!fd)
 		return;
-	if (fd->zf && fd->modified) {
+	if (fd->zf && fd->modified && !filesys_host_writes_blocked()) {
 		if (fd->flags & FLASHROM_EVERY_OTHER_BYTE) {
 			zfile_fseek(fd->zf, (fd->flags & FLASHROM_EVERY_OTHER_BYTE_ODD) ? 1 : 0, SEEK_SET);
 			int last = fd->lastwriteoffset + 1;

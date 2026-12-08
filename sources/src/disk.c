@@ -78,6 +78,7 @@ int disk_debug_track = -1;
 #ifdef __LIBRETRO__
 #include "libretro-core.h"
 extern bool opt_floppy_write_redirect;
+extern bool puae_save_readonly;
 #undef write_log
 #define write_log
 #endif
@@ -852,6 +853,10 @@ static bool ispcbridgedrive(int num)
 
 static bool drive_writeprotected(drive *drv)
 {
+#ifdef __LIBRETRO__
+	if (puae_save_readonly)
+		return true;
+#endif
 #ifdef FLOPPYBRIDGE
 	if (drv->bridge) {
 		bool v = drv->bridge->isWriteProtected();
@@ -985,7 +990,11 @@ int DISK_validate_filename (struct uae_prefs *p, const TCHAR *fname_in, int num,
 	if (crc32)
 		*crc32 = 0;
 	if (wrprot)
+#ifdef __LIBRETRO__
+		*wrprot = (p->floppy_read_only || puae_save_readonly) ? 1 : 0;
+#else
 		*wrprot = p->floppy_read_only ? 1 : 0;
+#endif
 	if (outfname)
 		outfname[0] = 0;
 
@@ -1000,7 +1009,15 @@ int DISK_validate_filename (struct uae_prefs *p, const TCHAR *fname_in, int num,
 		_tcscpy(outfname, outname);
 
 	if (leave_open || !zf) {
-		struct zfile *f = zfile_fopen (outname, _T("r+b"), ZFD_NORMAL | ZFD_DISKHISTORY);
+		struct zfile *f;
+#ifdef __LIBRETRO__
+		if (puae_save_readonly) {
+			if (wrprot)
+				*wrprot = 1;
+			f = zfile_fopen (outname, _T("rb"), ZFD_NORMAL | ZFD_DISKHISTORY);
+		} else
+#endif
+		f = zfile_fopen (outname, _T("r+b"), ZFD_NORMAL | ZFD_DISKHISTORY);
 		if (!f) {
 			if (wrprot)
 				*wrprot = 1;
@@ -1016,8 +1033,13 @@ int DISK_validate_filename (struct uae_prefs *p, const TCHAR *fname_in, int num,
 		return f ? 1 : 0;
 	} else {
 		if (zfile_exists (outname)) {
+#ifdef __LIBRETRO__
+			if (wrprot && !p->floppy_read_only && !puae_save_readonly)
+				*wrprot = 0;
+#else
 			if (wrprot && !p->floppy_read_only)
 				*wrprot = 0;
+#endif
 			if (crc32) {
 				struct zfile *f = zfile_fopen (outname, _T("rb"), ZFD_NORMAL | ZFD_DISKHISTORY);
 				if (f)
@@ -3241,6 +3263,10 @@ int disk_setwriteprotect (struct uae_prefs *p, int num, const TCHAR *fname_in, b
 	drive_type drvtype;
 	TCHAR outfname[MAX_DPATH];
 
+#ifdef __LIBRETRO__
+	if (puae_save_readonly)
+		return 0;
+#endif
 	write_log(_T("disk_setwriteprotect %d '%s' %d\n"), num, fname_in, writeprotected);
 
 	oldprotect = diskfile_iswriteprotect (p, fname_in, num, &needwritefile, &drvtype);

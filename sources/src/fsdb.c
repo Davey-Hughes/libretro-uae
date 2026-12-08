@@ -130,7 +130,7 @@ void fsdb_clean_dir (a_inode *dir)
 	FILE *f;
 	off_t pos1 = 0, pos2;
 
-	if (!dir->nname)
+	if (filesys_host_writes_blocked() || !dir->nname)
 		return;
 	n = build_nname (dir->nname, FSDB_FILE);
 	f = uae_tfopen (n, _T("r+b"));
@@ -188,7 +188,7 @@ a_inode *fsdb_lookup_aino_aname (a_inode *base, const TCHAR *aname)
 {
 	FILE *f;
 
-	f = get_fsdb (base, _T("r+b"));
+	f = get_fsdb (base, _T("rb"));
 	if (f == 0) {
 		if (currprefs.filesys_custom_uaefsdb && (base->volflags & MYVOLUMEINFO_STREAMS))
 			return custom_fsdb_lookup_aino_aname (base, aname);
@@ -217,7 +217,7 @@ a_inode *fsdb_lookup_aino_nname (a_inode *base, const TCHAR *nname)
 	FILE *f;
 	char *s;
 
-	f = get_fsdb (base, _T("r+b"));
+	f = get_fsdb (base, _T("rb"));
 	if (f == 0) {
 		if (currprefs.filesys_custom_uaefsdb && (base->volflags & MYVOLUMEINFO_STREAMS))
 			return custom_fsdb_lookup_aino_nname (base, nname);
@@ -245,7 +245,7 @@ int fsdb_used_as_nname (a_inode *base, const TCHAR *nname)
 	FILE *f;
 	uae_u8 buf[1 + 4 + 257 + 257 + 81];
 
-	f = get_fsdb (base, _T("r+b"));
+	f = get_fsdb (base, _T("rb"));
 	if (f == 0) {
 		if (currprefs.filesys_custom_uaefsdb && (base->volflags & MYVOLUMEINFO_STREAMS))
 			return custom_fsdb_used_as_nname (base, nname);
@@ -311,6 +311,9 @@ void fsdb_dir_writeback (a_inode *dir)
 	a_inode *aino;
 	uae_u8 *tmpbuf;
 	int size, i;
+
+	if (filesys_host_writes_blocked())
+		return;
 
 	TRACE ((_T("fsdb writeback %s\n"), dir->aname));
 	/* First pass: clear dirty bits where unnecessary, and see if any work

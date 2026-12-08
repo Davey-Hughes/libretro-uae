@@ -46,6 +46,7 @@
 #include "pci_hw.h"
 #include "devices.h"
 #include "audio.h"
+#include "filesys.h"
 
 #ifdef WITH_X86
 
@@ -784,6 +785,8 @@ static void floppy_format(struct x86_bridge *xb, bool real)
 	int head = pcf->head;
 	int cyl = pcf->cyl;
 	if (valid_floppy && fr.img) {
+		if (filesys_host_writes_blocked())
+			fr.wrprot = true;
 		// TODO: CHRN values totally ignored
 		pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
 		uae_u8 buf[512];
@@ -872,6 +875,8 @@ static void floppy_write(struct x86_bridge *xb, bool real)
 			floppy_status[0] |= 0x40; // abnormal termination
 			floppy_status[2] |= 0x20; // wrong cylinder
 		} else if (fr.img) {
+			if (filesys_host_writes_blocked())
+				fr.wrprot = true;
 			int end = 0;
 			pcf->sector = floppy_cmd[4] - 1;
 			pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
@@ -3258,7 +3263,7 @@ static void x86_bridge_reset(int hardreset)
 			xfree(xb->ne2000_isa_board_state);
 			xb->ne2000_isa_board_state = NULL;
 		}
-		if (xb->cmosfile) {
+		if (xb->cmosfile && !filesys_host_writes_blocked()) {
 			zfile_fseek(xb->cmosfile, 0, SEEK_SET);
 			zfile_fwrite(nvrram, 1, xb->cmossize, xb->cmosfile);
 		}
@@ -4008,15 +4013,20 @@ bool x86_bridge_init(struct autoconfig_info *aci, uae_u32 romtype, int type)
 		AT = 1;
 		nvr_device.init();
 		TCHAR path[MAX_DPATH];
+		bool writes_blocked = filesys_host_writes_blocked();
 		cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
 		xb->cmossize = xb->type == TYPE_2386 ? 192 : 64;
-		xb->cmosfile = zfile_fopen_2(path, _T("rb+"));
-		if (!xb->cmosfile) {
-			xb->cmosfile = zfile_fopen_2(path, _T("wb"));
+		xb->cmosfile = zfile_fopen_2(path, writes_blocked ? _T("rb") : _T("rb+"));
+		if (!xb->cmosfile && !writes_blocked) {
+			xb->cmosfile = zfile_fopen_2(path, _T("wb+"));
 		}
 		memset(nvrram, 0, sizeof nvrram);
 		if (xb->cmosfile) {
 			zfile_fread(nvrram, 1, xb->cmossize, xb->cmosfile);
+			if (writes_blocked) {
+				zfile_fclose(xb->cmosfile);
+				xb->cmosfile = NULL;
+			}
 		}
 		loadnvr();
 		nvrmask = 127;

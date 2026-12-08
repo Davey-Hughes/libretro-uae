@@ -211,6 +211,7 @@ int hdf_open_target (struct hardfiledata *hfd, const char *pname)
 	int i;
 	struct uae_driveinfo *udi;
 	char *name = strdup (pname);
+	const char *openmode = hdf_is_readonly(hfd) ? "rb" : "r+b";
 
 	hfd->flags = 0;
 	hfd->drive_empty = 0;
@@ -237,7 +238,7 @@ int hdf_open_target (struct hardfiledata *hfd, const char *pname)
 				hfd->drive_empty = -1;
 		//	if (udi->readonly)
 		//		hfd->readonly = 1;
-			h = fopen (udi->device_path, /*hfd->readonly ? "rb" :*/ "r+b");
+			h = fopen (udi->device_path, openmode);
 			hfd->handle->h = h;
 			if (h == INVALID_HANDLE_VALUE)
 				goto end;
@@ -256,7 +257,7 @@ int hdf_open_target (struct hardfiledata *hfd, const char *pname)
 					hfd->dangerous = 1;
 					// clear GENERIC_WRITE
 					fclose (h);
-					h = fopen (udi->device_path, "r+b");
+					h = fopen (udi->device_path, openmode);
 					hfd->handle->h = h;
 					if (h == INVALID_HANDLE_VALUE)
 						goto end;
@@ -279,7 +280,7 @@ int hdf_open_target (struct hardfiledata *hfd, const char *pname)
 					zmode = 1;
 			}
 		}
-		h = fopen (name, hfd->ci.readonly ? "rb" : "r+b");
+		h = fopen (name, openmode);
 		if (h == INVALID_HANDLE_VALUE)
 			goto end;
 		hfd->handle->h = h;

@@ -21,6 +21,7 @@
 #include "newcpu.h"
 #include "debug.h"
 #include "zfile.h"
+#include "filesys.h"
 #include "gui.h"
 #include "cdtvcr.h"
 #include "blkdev.h"
@@ -108,11 +109,14 @@ static void cdtvcr_battram_reset (void)
 {
 	struct zfile *f;
 	size_t v;
+	bool writes_blocked = filesys_host_writes_blocked();
 
 	memset (cdtvcr_ram, 0, CDTVCR_RAM_SIZE);
 	cfgfile_resolve_path_out_load(currprefs.flashfile, flashfilepath, MAX_DPATH, PATH_ROM);
-	f = zfile_fopen (flashfilepath, _T("rb+"), ZFD_NORMAL);
+	f = zfile_fopen (flashfilepath, writes_blocked ? _T("rb") : _T("rb+"), ZFD_NORMAL);
 	if (!f) {
+		if (writes_blocked)
+			return;
 		f = zfile_fopen (flashfilepath, _T("wb"), 0);
 		if (f) {
 			zfile_fwrite (cdtvcr_ram, CDTVCR_RAM_SIZE, 1, f);
@@ -121,7 +125,7 @@ static void cdtvcr_battram_reset (void)
 		return;
 	}
 	v = zfile_fread (cdtvcr_ram, 1, CDTVCR_RAM_SIZE, f);
-	if (v < CDTVCR_RAM_SIZE)
+	if (!writes_blocked && v < CDTVCR_RAM_SIZE)
 		zfile_fwrite (cdtvcr_ram + v, 1, CDTVCR_RAM_SIZE - v, f);
 	zfile_fclose (f);
 }
@@ -137,6 +141,8 @@ static void cdtvcr_battram_write (int addr, int v)
 	if (cdtvcr_ram[offset] == v)
 		return;
 	cdtvcr_ram[offset] = v;
+	if (filesys_host_writes_blocked())
+		return;
 	f = zfile_fopen (flashfilepath, _T("rb+"), ZFD_NORMAL);
 	if (!f)
 		return;

@@ -3,6 +3,8 @@
 #include "libretro-mapper.h"
 #include "libretro-graph.h"
 #include "vfs/vfs_implementation.h"
+#include "compat/fopen_utf8.h"
+#include "streams/file_stream.h"
 
 #include "retrodep/WHDLoad_files.zip.c"
 #include "retrodep/WHDLoad_prefs.gz.c"
@@ -118,6 +120,31 @@ static bool opt_video_vresolution_auto = false;
 bool opt_floppy_sound_empty_mute = false;
 bool opt_floppy_multidrive = false;
 bool opt_floppy_write_redirect = false;
+bool puae_save_readonly = false;
+static char whdload_private_directory[RETRO_PATH_MAX];
+
+static FILE *retro_fopen_utf8(const char *path, const char *mode)
+{
+#ifdef USE_LIBRETRO_VFS
+   return fopen(path, mode);
+#else
+   return (FILE *)fopen_utf8(path, mode);
+#endif
+}
+
+static int retro_rename_utf8(const char *old_path, const char *new_path)
+{
+   return filestream_rename(old_path, new_path);
+}
+
+static void retro_release_whdload_private_directory(void)
+{
+   if (!string_is_empty(whdload_private_directory))
+   {
+      remove_recurse(whdload_private_directory);
+      whdload_private_directory[0] = '\0';
+   }
+}
 uint8_t opt_autoloadfastforward = 0;
 uint8_t opt_use_whdload = 1;
 uint8_t opt_use_whdload_theme = 0;
@@ -267,6 +294,7 @@ static bool libretro_supports_option_categories = false;
 
 char retro_save_directory[RETRO_PATH_MAX] = {0};
 char retro_temp_root[RETRO_PATH_MAX] = {0};
+char retro_private_temp_root[RETRO_PATH_MAX] = {0};
 char retro_temp_directory[RETRO_PATH_MAX] = {0};
 char retro_system_directory[RETRO_PATH_MAX] = {0};
 char retro_system_data_directory[RETRO_PATH_MAX] = {0};
@@ -588,7 +616,7 @@ static void upload_output_audio_buffer()
 static void floppy_open_redirect(int8_t drive)
 {
    /* Force check for redirected save disks and uncompress found gzs */
-   if (opt_floppy_write_redirect)
+   if (opt_floppy_write_redirect && !puae_save_readonly)
    {
       uint8_t i;
       uint8_t drive_i    = 0;
@@ -635,6 +663,8 @@ static void floppy_open_redirect(int8_t drive)
 
 static void floppy_close_redirect(int8_t drive)
 {
+   if (puae_save_readonly)
+      return;
    /* Force check for redirected save disks to remove unsaved */
    {
       uint8_t i;
@@ -754,6 +784,124 @@ static void retro_set_paths(void)
             retro_system_directory, DIR_SEP_STR, "uae");
 }
 
+static unsigned long retro_private_pid(void)
+{
+#ifdef _WIN32
+   return (unsigned long)GetCurrentProcessId();
+#elif defined(__unix__) || defined(__APPLE__) || defined(__linux__)
+   return (unsigned long)getpid();
+#else
+   return 0UL;
+#endif
+}
+
+bool retro_get_private_temp_root(char *out, size_t out_size)
+{
+   size_t len;
+
+   if (!out || out_size < 2)
+      return false;
+   out[0] = '\0';
+
+#ifdef _WIN32
+   {
+      wchar_t wtmp[MAX_PATH + 2];
+      DWORD wlen = GetTempPathW(MAX_PATH + 1, wtmp);
+      if (wlen > 0 && wlen <= MAX_PATH)
+      {
+         char *utf8 = utf16_to_utf8_string_alloc(wtmp);
+         if (utf8)
+         {
+            if (strlcpy(out, utf8, out_size) >= out_size)
+               out[0] = '\0';
+            free(utf8);
+         }
+      }
+      if (!out[0])
+      {
+         const wchar_t *wenv = _wgetenv(L"TEMP");
+         if (!wenv || !wenv[0])
+            wenv = _wgetenv(L"TMP");
+         if (wenv && wenv[0])
+         {
+            char *utf8 = utf16_to_utf8_string_alloc(wenv);
+            if (utf8)
+            {
+               if (strlcpy(out, utf8, out_size) >= out_size)
+                  out[0] = '\0';
+               free(utf8);
+            }
+         }
+      }
+   }
+#else
+   {
+      const char *env = getenv("TMPDIR");
+      if (!env || env[0] != '/')
+         env = getenv("TEMP");
+      if (!env || env[0] != '/')
+         env = getenv("TMP");
+      if (!env || env[0] != '/')
+         env = "/tmp";
+      if (strlcpy(out, env, out_size) >= out_size)
+         return false;
+   }
+#endif
+
+   len = strlen(out);
+   while (len > 1 && (out[len - 1] == '/' || out[len - 1] == '\\'))
+   {
+#ifdef _WIN32
+      if (len == 3 && out[1] == ':')
+         break;
+#endif
+      out[--len] = '\0';
+   }
+
+   return out[0] != '\0' && path_is_directory(out);
+}
+
+static bool retro_make_exclusive_private_dir(const char *root, const char *prefix,
+      bool dotted, char *out, size_t out_size)
+{
+   unsigned long pid = retro_private_pid();
+   char path[RETRO_PATH_MAX];
+   size_t root_len;
+   const char *sep;
+   unsigned i;
+
+   if (!root || !root[0] || !out || !out_size)
+      return false;
+
+   root_len = strlen(root);
+   sep = (root[root_len - 1] == '/' || root[root_len - 1] == '\\') ? "" : DIR_SEP_STR;
+
+   for (i = 0; i < 256; i++)
+   {
+      int len;
+      int result;
+      if (dotted)
+         len = snprintf(path, sizeof(path), "%s%s%s.%lus%u",
+               root, sep, prefix, pid, i);
+      else
+         len = snprintf(path, sizeof(path), "%s%s%s-%lu-%u",
+               root, sep, prefix, pid, i);
+      if (len < 0 || (size_t)len >= sizeof(path))
+         break;
+      result = retro_vfs_mkdir_impl(path);
+      if (result == -2)
+         continue;
+      if (result != 0)
+         break;
+      if (strlcpy(out, path, out_size) < out_size)
+         return true;
+      retro_rmdir(path);
+      break;
+   }
+
+   return false;
+}
+
 bool retro_prepare_archive_directory(void)
 {
    char path[RETRO_PATH_MAX];
@@ -761,6 +909,30 @@ bool retro_prepare_archive_directory(void)
 
    if (retro_temp_directory[0])
       return true;
+
+   if (puae_save_readonly)
+   {
+      char priv_root[RETRO_PATH_MAX];
+      char slot_dir[RETRO_PATH_MAX];
+
+      if (retro_get_private_temp_root(priv_root, sizeof(priv_root))
+            && retro_make_exclusive_private_dir(priv_root, "puae", false,
+               slot_dir, sizeof(slot_dir)))
+      {
+         int len = snprintf(path, sizeof(path), "%s" DIR_SEP_STR "TEMP", slot_dir);
+         if (len > 0 && (size_t)len < sizeof(path)
+               && retro_vfs_mkdir_impl(path) == 0)
+         {
+            strlcpy(retro_private_temp_root, priv_root, sizeof(retro_private_temp_root));
+            strlcpy(retro_temp_directory, path, sizeof(retro_temp_directory));
+            return true;
+         }
+         retro_rmdir(slot_dir);
+      }
+
+      log_cb(RETRO_LOG_ERROR, "Unable to create a private archive extraction directory.\n");
+      return false;
+   }
 
    if (retro_temp_root[0] && path_mkdir(retro_temp_root))
    {
@@ -802,6 +974,7 @@ void retro_release_archive_directory(void)
       remove_recurse(retro_temp_directory);
       retro_temp_directory[0] = '\0';
    }
+   retro_private_temp_root[0] = '\0';
 }
 
 static void free_puae_core_options(void)
@@ -5186,6 +5359,7 @@ void retro_deinit(void)
    if (save_state_file_size)
       leave_program();
 
+   retro_release_whdload_private_directory();
    retro_release_archive_directory();
 
    /* Clean Disc Control context */
@@ -5559,6 +5733,7 @@ static void retro_config_force_region(void)
 static void retro_config_boot_hd(void)
 {
    char *tmp_str       = NULL;
+   const char *access  = puae_save_readonly ? "ro" : "rw";
    char boothd_size[5] = {0};
    char volume[10]     = {0};
    char label[10]      = {0};
@@ -5610,7 +5785,7 @@ static void retro_config_boot_hd(void)
       /* Init Boot HD */
       char boothd_hdf[RETRO_PATH_MAX];
       path_join(boothd_hdf, retro_save_directory, LIBRETRO_PUAE_PREFIX ".hdf");
-      if (!path_is_valid(boothd_hdf))
+      if (!puae_save_readonly && !path_is_valid(boothd_hdf))
       {
          log_cb(RETRO_LOG_INFO, "Boot HD image file \"%s\" not found, attempting to create...\n", boothd_hdf);
          if (make_hdf(boothd_hdf, boothd_size, label))
@@ -5624,7 +5799,7 @@ static void retro_config_boot_hd(void)
          bool hdf_rdb = is_hdf_rdb(tmp_str);
 
          if (hdf_rdb)
-            retro_config_append("hardfile2=rw,%s:\"%s\",0,0,0,512,0,,uae0\n", volume, tmp_str);
+            retro_config_append("hardfile2=%s,%s:\"%s\",0,0,0,512,0,,uae0\n", access, volume, tmp_str);
          else
          {
             /* Guesstimate surfaces */
@@ -5632,7 +5807,7 @@ static void retro_config_boot_hd(void)
             if ((fsize(tmp_str) / 1024) >= (1024 * 1024))
                surfaces = 16;
 
-            retro_config_append("hardfile2=rw,%s:\"%s\",32,%d,2,512,0,,uae0\n", volume, tmp_str, surfaces);
+            retro_config_append("hardfile2=%s,%s:\"%s\",32,%d,2,512,0,,uae0\n", access, volume, tmp_str, surfaces);
          }
       }
    }
@@ -5642,7 +5817,7 @@ static void retro_config_boot_hd(void)
       char boothd_path[RETRO_PATH_MAX];
       path_join(boothd_path, retro_save_directory, label);
 
-      if (!path_is_directory(boothd_path))
+      if (!puae_save_readonly && !path_is_directory(boothd_path))
       {
          log_cb(RETRO_LOG_INFO, "Boot HD image directory \"%s\" not found, attempting to create...\n", boothd_path);
          path_mkdir(boothd_path);
@@ -5650,9 +5825,9 @@ static void retro_config_boot_hd(void)
       if (path_is_directory(boothd_path))
       {
          tmp_str = string_replace_substring(boothd_path, strlen(boothd_path), "\\", strlen("\\"), "\\\\", strlen("\\\\"));
-         retro_config_append("filesystem2=rw,%s:%s:\"%s\",0\n", volume, label, tmp_str);
+         retro_config_append("filesystem2=%s,%s:%s:\"%s\",0\n", access, volume, label, tmp_str);
       }
-      else
+      else if (!puae_save_readonly)
          log_cb(RETRO_LOG_ERROR, "Unable to create Boot HD directory: \"%s\".\n", boothd_path);
    }
 
@@ -5915,7 +6090,23 @@ static void retro_config_harddrives(void)
 
 #define KS_NUM 4
 
-static void whdload_kscopy(void)
+static bool whdload_make_private_directory(void)
+{
+   char priv_root[RETRO_PATH_MAX];
+
+   if (!string_is_empty(whdload_private_directory))
+      return true;
+
+   if (retro_get_private_temp_root(priv_root, sizeof(priv_root))
+         && retro_make_exclusive_private_dir(priv_root, "puae-whdload", true,
+            whdload_private_directory, sizeof(whdload_private_directory)))
+      return true;
+
+   log_cb(RETRO_LOG_ERROR, "Unable to create a private WHDLoad directory.\n");
+   return false;
+}
+
+static void whdload_kscopy(const char *helper_directory)
 {
    char ks_src[RETRO_PATH_MAX] = {0};
    char ks_dst[RETRO_PATH_MAX] = {0};
@@ -5946,7 +6137,7 @@ static void whdload_kscopy(void)
             retro_system_directory, DIR_SEP_STR, kickstart[x]);
 
       snprintf(ks_dst, sizeof(ks_dst), "%s%sWHDLoad%sDevs%sKickstarts%s%s",
-            retro_save_directory, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, kickstart[x]);
+            helper_directory, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, kickstart[x]);
 
       valid = path_is_valid(ks_src);
       if (!valid)
@@ -6000,7 +6191,7 @@ static void whdload_kscopy(void)
    }
 }
 
-static void whdload_prefs_copy(void)
+static void whdload_prefs_copy(const char *helper_directory, const char *prefs_path)
 {
    char src[RETRO_PATH_MAX] = {0};
    char dst[RETRO_PATH_MAX] = {0};
@@ -6012,7 +6203,7 @@ static void whdload_prefs_copy(void)
    snprintf(src, sizeof(src), "%s%s%s",
          retro_system_directory, DIR_SEP_STR, filename);
    snprintf(dst, sizeof(dst), "%s%sWHDLoad%sDevs%sKickstarts%s%s",
-         retro_save_directory, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, filename);
+          helper_directory, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, filename);
 
    if (!path_is_valid(dst) && path_is_valid(src))
    {
@@ -6028,7 +6219,7 @@ static void whdload_prefs_copy(void)
    snprintf(src, sizeof(src), "%s%s%s",
          retro_system_directory, DIR_SEP_STR, filename);
    snprintf(dst, sizeof(dst), "%s%sWHDLoad%sL%s%s",
-         retro_save_directory, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, filename);
+          helper_directory, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, filename);
 
    if (!path_is_valid(dst) && path_is_valid(src))
    {
@@ -6041,10 +6232,9 @@ static void whdload_prefs_copy(void)
    /* WHDLoad.prefs always */
    snprintf(filename, sizeof(filename), "%s", "WHDLoad.prefs");
 
-   snprintf(src, sizeof(src), "%s%s%s",
-         retro_system_directory, DIR_SEP_STR, filename);
+   strlcpy(src, prefs_path, sizeof(src));
    snprintf(dst, sizeof(dst), "%s%sWHDLoad%sS%s%s",
-         retro_save_directory, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, filename);
+          helper_directory, DIR_SEP_STR, DIR_SEP_STR, DIR_SEP_STR, filename);
 
    if (path_is_valid(src))
    {
@@ -6067,7 +6257,8 @@ static void whdload_prefs_copy(void)
 static void whdload_quitkey(void)
 {
    int i;
-   if (     opt_use_whdload_nowritecache
+   if (     puae_save_readonly
+         || opt_use_whdload_nowritecache
          || string_is_empty(currprefs.mountconfig[0].ci.devname))
       return;
 
@@ -6744,6 +6935,17 @@ static bool retro_create_config(void)
             /* WHDLoad support */
             if (opt_use_whdload)
             {
+               const char *helper_directory = retro_save_directory;
+               const char *prefs_directory = retro_system_directory;
+
+               if (puae_save_readonly)
+               {
+                  if (!whdload_make_private_directory())
+                     return false;
+                  helper_directory = whdload_private_directory;
+                  prefs_directory = whdload_private_directory;
+               }
+
                /* Manipulate WHDLoad.prefs */
                int WHDLoad_ConfigDelay = 0;
                int WHDLoad_SplashDelay = 0;
@@ -6765,17 +6967,25 @@ static bool retro_create_config(void)
 
                FILE *whdload_prefs_fp;
                char whdload_prefs_path[RETRO_PATH_MAX];
-               path_join(whdload_prefs_path, retro_system_directory, "WHDLoad.prefs");
+               path_join(whdload_prefs_path, prefs_directory, "WHDLoad.prefs");
+
+               if (puae_save_readonly && !path_is_valid(whdload_prefs_path))
+               {
+                  char shared_prefs[RETRO_PATH_MAX];
+                  path_join(shared_prefs, retro_system_directory, "WHDLoad.prefs");
+                  if (path_is_valid(shared_prefs) && fcopy(shared_prefs, whdload_prefs_path) < 0)
+                     retro_remove(whdload_prefs_path);
+               }
 
                if (!path_is_valid(whdload_prefs_path))
                {
                   log_cb(RETRO_LOG_INFO, "WHDLoad.prefs \"%s\" not found, attempting to create...\n", whdload_prefs_path);
 
                   char whdload_prefs_gz_path[RETRO_PATH_MAX];
-                  path_join(whdload_prefs_gz_path, retro_system_directory, "WHDLoad.prefs.gz");
+                  path_join(whdload_prefs_gz_path, prefs_directory, "WHDLoad.prefs.gz");
 
                   FILE *whdload_prefs_gz_fp;
-                  if ((whdload_prefs_gz_fp = fopen(whdload_prefs_gz_path, "wb")))
+                  if ((whdload_prefs_gz_fp = retro_fopen_utf8(whdload_prefs_gz_path, "wb")))
                   {
                      /* Write GZ */
                      fwrite(whdload_WHDLoad_prefs_gz, whdload_WHDLoad_prefs_gz_len, 1, whdload_prefs_gz_fp);
@@ -6791,15 +7001,15 @@ static bool retro_create_config(void)
 
                FILE *whdload_prefs_new_fp;
                char whdload_prefs_new_path[RETRO_PATH_MAX];
-               path_join(whdload_prefs_new_path, retro_system_directory, "WHDLoad.prefs_new");
+               path_join(whdload_prefs_new_path, prefs_directory, "WHDLoad.prefs_new");
 
                char whdload_prefs_backup_path[RETRO_PATH_MAX];
-               path_join(whdload_prefs_backup_path, retro_system_directory, "WHDLoad.prefs_backup");
+               path_join(whdload_prefs_backup_path, prefs_directory, "WHDLoad.prefs_backup");
 
                char whdload_buf[256]      = {0};
                char whdload_buf_row[256]  = {0};
                char whdload_buf_new[4096] = {0};
-               if ((whdload_prefs_fp = fopen(whdload_prefs_path, "r")))
+               if ((whdload_prefs_fp = retro_fopen_utf8(whdload_prefs_path, "r")))
                {
                   bool whdload_prefs_changes  = false;
                   bool whdload_quitkey_set    = false;
@@ -6853,7 +7063,7 @@ static bool retro_create_config(void)
 
                   if (whdload_prefs_changes)
                   {
-                     if ((whdload_prefs_new_fp = fopen(whdload_prefs_new_path, "w")))
+                     if ((whdload_prefs_new_fp = retro_fopen_utf8(whdload_prefs_new_path, "w")))
                      {
                         fprintf(whdload_prefs_new_fp, "%s", whdload_buf_new);
                         fclose(whdload_prefs_new_fp);
@@ -6865,16 +7075,16 @@ static bool retro_create_config(void)
                      retro_remove(whdload_prefs_backup_path);
 
                      /* Backup old and update new prefs */
-                     rename(whdload_prefs_path, whdload_prefs_backup_path);
-                     rename(whdload_prefs_new_path, whdload_prefs_path);
+                     retro_rename_utf8(whdload_prefs_path, whdload_prefs_backup_path);
+                     retro_rename_utf8(whdload_prefs_new_path, whdload_prefs_path);
                   }
                }
 
                char whdload_path[RETRO_PATH_MAX];
-               path_join(whdload_path, retro_save_directory, "WHDLoad");
+               path_join(whdload_path, helper_directory, "WHDLoad");
 
                char whdload_c_path[RETRO_PATH_MAX];
-               path_join(whdload_c_path, retro_save_directory, "WHDLoad/C");
+               path_join(whdload_c_path, helper_directory, "WHDLoad/C");
 
                /* Verify WHDLoad */
                if (!path_is_directory(whdload_path) || (path_is_directory(whdload_path) && !path_is_directory(whdload_c_path)))
@@ -6883,10 +7093,10 @@ static bool retro_create_config(void)
                   path_mkdir(whdload_path);
 
                   char whdload_files_zip_path[RETRO_PATH_MAX];
-                  path_join(whdload_files_zip_path, retro_save_directory, "WHDLoad_files.zip");
+                  path_join(whdload_files_zip_path, helper_directory, "WHDLoad_files.zip");
 
                   FILE *whdload_files_zip_fp;
-                  if ((whdload_files_zip_fp = fopen(whdload_files_zip_path, "wb")))
+                  if ((whdload_files_zip_fp = retro_fopen_utf8(whdload_files_zip_path, "wb")))
                   {
                      /* Write ZIP */
                      fwrite(whdload_WHDLoad_files_zip, whdload_WHDLoad_files_zip_len, 1, whdload_files_zip_fp);
@@ -6913,19 +7123,19 @@ static bool retro_create_config(void)
                   tmp_str = NULL;
 
                   /* Check and copy Kickstarts */
-                  whdload_kscopy();
+                  whdload_kscopy(helper_directory);
 
                   /* Copy required files host-wise with file mode */
                   if (path_is_valid(whdload_prefs_path))
-                     whdload_prefs_copy();
+                     whdload_prefs_copy(helper_directory, whdload_prefs_path);
 
                   /* Rename theme prefs if necessary */
                   char whdload_theme_path[RETRO_PATH_MAX];
-                  path_join(whdload_theme_path, retro_save_directory, "WHDLoad/Devs/system-configuration");
+                  path_join(whdload_theme_path, helper_directory, "WHDLoad/Devs/system-configuration");
                   char whdload_theme_default_path[RETRO_PATH_MAX];
-                  path_join(whdload_theme_default_path, retro_save_directory, "WHDLoad/Devs/system-configuration-default");
+                  path_join(whdload_theme_default_path, helper_directory, "WHDLoad/Devs/system-configuration-default");
                   char whdload_theme_native_path[RETRO_PATH_MAX];
-                  path_join(whdload_theme_native_path, retro_save_directory, "WHDLoad/Devs/system-configuration-native");
+                  path_join(whdload_theme_native_path, helper_directory, "WHDLoad/Devs/system-configuration-native");
 
                   /* Default (black) */
                   if (!opt_use_whdload_theme)
@@ -6966,7 +7176,7 @@ static bool retro_create_config(void)
                /* Verify WHDSaves */
                char whdsaves_path[RETRO_PATH_MAX];
                path_join(whdsaves_path, retro_save_directory, "WHDSaves");
-               if (!path_is_directory(whdsaves_path))
+               if (!puae_save_readonly && !path_is_directory(whdsaves_path))
                   path_mkdir(whdsaves_path);
                /* Attach directory */
                if (path_is_directory(whdsaves_path))
@@ -6976,11 +7186,12 @@ static bool retro_create_config(void)
 #else
                   tmp_str = strdup(whdsaves_path);
 #endif
-                  retro_config_append("filesystem2=rw,WHDSaves:WHDSaves:\"%s\",0\n", tmp_str);
+                  retro_config_append("filesystem2=%s,WHDSaves:WHDSaves:\"%s\",0\n",
+                        puae_save_readonly ? "ro" : "rw", tmp_str);
                   free(tmp_str);
                   tmp_str = NULL;
                }
-               else
+               else if (!puae_save_readonly)
                   log_cb(RETRO_LOG_ERROR, "Unable to create WHDSaves image directory: \"%s\".\n", whdsaves_path);
             }
 
@@ -8706,6 +8917,8 @@ void retro_run(void)
 
 bool retro_load_game(const struct retro_game_info *info)
 {
+   retro_release_whdload_private_directory();
+   puae_save_readonly = false;
    /* Pixel format */
    if (!pix_bytes_initialized)
    {
@@ -8806,7 +9019,7 @@ void retro_unload_game(void)
    whdload_quitkey();
 
    /* Gzip savedisks */
-   if (dc && dc->count > 1 && !string_is_empty(changed_prefs.floppyslots[0].df))
+   if (!puae_save_readonly && dc && dc->count > 1 && !string_is_empty(changed_prefs.floppyslots[0].df))
       dc_save_disk_compress(dc);
 
    /* Close redirected save disks */

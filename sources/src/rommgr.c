@@ -1957,6 +1957,8 @@ static int read_rom_file(uae_u8 *buf, const struct romdata *rd, bool rw)
 
 	if (!rl || rl->path[0] == '\0')
 		return 0;
+	if (filesys_host_writes_blocked())
+		rw = false;
 	zf = zfile_fopen (rl->path, rw ? _T("rb+") : _T("rb"), ZFD_NORMAL);
 	if (!zf)
 		return 0;
@@ -2844,13 +2846,14 @@ struct zfile *flashromfile_open(const TCHAR *name)
 {
 	struct zfile *f;
 	TCHAR path[MAX_DPATH];
-	bool rw = true;
+	bool writes_blocked = filesys_host_writes_blocked();
+	bool rw = !writes_blocked;
 
 	if (name == NULL || !name[0])
 		return NULL;
 	f = zfile_fopen(name, _T("rb"), ZFD_NORMAL);
 	if (f) {
-		if (zfile_iscompressed(f)) {
+		if (writes_blocked || zfile_iscompressed(f)) {
 			rw = false;
 		} else {
 			zfile_fclose(f);
@@ -2858,16 +2861,16 @@ struct zfile *flashromfile_open(const TCHAR *name)
 		}
 	}
 	if (!f) {
-		rw = true;
-		f = zfile_fopen(name, _T("rb+"), ZFD_NONE);
+		rw = !writes_blocked;
+		f = writes_blocked ? NULL : zfile_fopen(name, _T("rb+"), ZFD_NONE);
 		if (!f) {
 			rw = false;
 			f = zfile_fopen(name, _T("rb"), ZFD_NORMAL);
 			if (!f) {
 				fetch_rompath(path, sizeof path / sizeof(TCHAR));
 				_tcscat(path, name);
-				rw = true;
-				f = zfile_fopen(path, _T("rb+"), ZFD_NONE);
+				rw = !writes_blocked;
+				f = writes_blocked ? NULL : zfile_fopen(path, _T("rb+"), ZFD_NONE);
 				if (!f) {
 					rw = false;
 					f = zfile_fopen(path, _T("rb"), ZFD_NORMAL);
