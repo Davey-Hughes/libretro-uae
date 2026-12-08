@@ -122,29 +122,6 @@ bool opt_floppy_multidrive = false;
 bool opt_floppy_write_redirect = false;
 bool puae_save_readonly = false;
 static char whdload_private_directory[RETRO_PATH_MAX];
-
-static FILE *retro_fopen_utf8(const char *path, const char *mode)
-{
-#ifdef USE_LIBRETRO_VFS
-   return fopen(path, mode);
-#else
-   return (FILE *)fopen_utf8(path, mode);
-#endif
-}
-
-static int retro_rename_utf8(const char *old_path, const char *new_path)
-{
-   return filestream_rename(old_path, new_path);
-}
-
-static void retro_release_whdload_private_directory(void)
-{
-   if (!string_is_empty(whdload_private_directory))
-   {
-      remove_recurse(whdload_private_directory);
-      whdload_private_directory[0] = '\0';
-   }
-}
 uint8_t opt_autoloadfastforward = 0;
 uint8_t opt_use_whdload = 1;
 uint8_t opt_use_whdload_theme = 0;
@@ -336,6 +313,59 @@ static void puae_speculative_discard(void)
    cdtv_speculative_discard();
    cdtvcr_speculative_discard();
 #endif
+}
+
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+static bool puae_save_api_active = false;
+static struct retro_save_frontend_interface puae_save_frontend = {0};
+static char puae_save_orig_content_path[RETRO_PATH_MAX] = {0};
+static bool puae_save_registered_once = false;
+static bool puae_save_last_has_floppy = false;
+static bool puae_save_last_has_whdsaves = false;
+static bool puae_save_last_whdsaves_unload = false;
+static char puae_save_last_whdsaves_path[RETRO_PATH_MAX] = {0};
+
+static void puae_reset_save_item_state(void)
+{
+   puae_save_api_active = false;
+   memset(&puae_save_frontend, 0, sizeof(puae_save_frontend));
+   puae_save_orig_content_path[0] = '\0';
+   puae_save_registered_once = false;
+   puae_save_last_has_floppy = false;
+   puae_save_last_has_whdsaves = false;
+   puae_save_last_whdsaves_unload = false;
+   puae_save_last_whdsaves_path[0] = '\0';
+}
+
+static void puae_refresh_save_items_inner(void);
+static void puae_refresh_save_items(void);
+#else
+static void puae_reset_save_item_state(void) {}
+static void puae_refresh_save_items_inner(void) {}
+static void puae_refresh_save_items(void) {}
+#endif
+
+static FILE *retro_fopen_utf8(const char *path, const char *mode)
+{
+#ifdef USE_LIBRETRO_VFS
+   return fopen(path, mode);
+#else
+   return (FILE *)fopen_utf8(path, mode);
+#endif
+}
+
+static int retro_rename_utf8(const char *old_path, const char *new_path)
+{
+   return filestream_rename(old_path, new_path);
+}
+
+static void retro_release_whdload_private_directory(void)
+{
+   if (!string_is_empty(whdload_private_directory))
+   {
+      remove_recurse(whdload_private_directory);
+      whdload_private_directory[0] = '\0';
+   }
 }
 
 retro_input_state_t input_state_cb = NULL;
@@ -5120,6 +5150,9 @@ static void update_variables(void)
 
    /* Hide/show core options */
    retro_set_options_display();
+
+   if (libretro_runloop_active)
+      puae_refresh_save_items();
 }
 
 /*****************************************************************************/
@@ -5193,6 +5226,7 @@ bool retro_disk_set_eject_state(bool ejected)
       }
    }
 
+   puae_refresh_save_items();
    return true;
 }
 
@@ -5243,6 +5277,7 @@ bool retro_disk_set_image_index(unsigned index)
          }
 
          display_current_image(dc->labels[dc->index], false);
+         puae_refresh_save_items();
          return true;
       }
    }
@@ -5262,10 +5297,13 @@ static bool retro_disk_replace_image_index(unsigned index, const struct retro_ga
 {
    if (dc)
    {
+      bool ok = true;
       if (info != NULL)
-         return dc_replace_file(dc, index, info->path);
-      dc_remove_file(dc, index);
-      return true;
+         ok = dc_replace_file(dc, index, info->path);
+      else
+         dc_remove_file(dc, index);
+      puae_refresh_save_items();
+      return ok;
    }
 
    return false;
@@ -7734,6 +7772,7 @@ static void retro_reset_hard(void)
       inputdevice_updateconfig(NULL, &currprefs);
 
    uae_reset(1, 0); /* hardreset, keyboardreset */
+   puae_refresh_save_items();
 }
 
 static void retro_reset_soft(void)
@@ -8901,12 +8940,16 @@ void retro_run(void)
       /* Re-run emulation first pass */
       libretro_runloop_active = false;
       restart_pending = m68k_go(1, 0);
+      if (!speculative)
+         puae_refresh_save_items_inner();
    }
 
    /* Resume emulation for 1 frame (may_quit, resume) */
    libretro_runloop_active = true;
    restart_pending = m68k_go(1, 1);
    retro_now += 1000000 / retro_refresh;
+   if (!speculative)
+      puae_refresh_save_items_inner();
 
    /* Handle statusbar text, audio filter type & video geometry + resolution */
    update_audiovideo();
@@ -8980,10 +9023,135 @@ void retro_run(void)
       retro_reset_hard();
 }
 
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+extern bool puae_writable_direct_adf(const char *path);
+
+static void puae_refresh_save_items_inner(void)
+{
+   struct retro_save_item items[2] = {{0}};
+   struct retro_save_interface iface = {0};
+   struct retro_save_item *item;
+   bool has_floppy = false;
+   bool has_whdsaves = false;
+   const char *whdsaves_path = NULL;
+   const char *ext;
+   unsigned count = 0, i;
+
+   if (!puae_save_api_active || !environ_cb)
+      return;
+
+   ext = puae_save_orig_content_path[0] ? path_get_extension(puae_save_orig_content_path) : NULL;
+   if (ext && !strcasecmp(ext, "adf")
+         && puae_writable_direct_adf(puae_save_orig_content_path)
+         && (puae_save_frontend.storage_kinds & RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_IN_CONTENT)))
+      has_floppy = true;
+
+   if (!puae_save_readonly && !currprefs.harddrive_read_only
+         && (puae_save_frontend.storage_kinds & RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_CORE_FOLDER)))
+   {
+      for (i = 0; i < (unsigned)currprefs.mountitems; i++)
+      {
+         const struct uaedev_config_info *mount = &currprefs.mountconfig[i].ci;
+         if (mount->type == UAEDEV_DIR && !mount->readonly
+               && !strcmp(mount->volname, "WHDSaves")
+               && !string_is_empty(mount->rootdir))
+         {
+            has_whdsaves = true;
+            whdsaves_path = mount->rootdir;
+            break;
+         }
+      }
+   }
+
+   bool whdsaves_unload = !opt_use_whdload_nowritecache;
+
+   if (!puae_save_registered_once && !has_floppy && !has_whdsaves)
+      return;
+
+   if (puae_save_registered_once
+         && has_floppy == puae_save_last_has_floppy
+         && has_whdsaves == puae_save_last_has_whdsaves
+         && (!has_whdsaves
+            || (whdsaves_unload == puae_save_last_whdsaves_unload
+               && !strcmp(whdsaves_path, puae_save_last_whdsaves_path))))
+      return;
+
+   if (has_floppy)
+   {
+      item = &items[count++];
+      item->id = "floppy";
+      item->label = "Writable floppy";
+      item->storage = RETRO_SAVE_STORAGE_IN_CONTENT;
+      item->scope = RETRO_SAVE_SCOPE_CONTENT;
+      item->root = RETRO_SAVE_ROOT_CONTENT_FILE;
+      item->flags = puae_save_frontend.item_flags & RETRO_SAVE_FLAG_CONTAINS_CONTENT;
+      item->legacy_memory = RETRO_SAVE_NO_LEGACY_MEMORY;
+      item->role = RETRO_SAVE_ROLE_PROGRESS;
+      item->state_relation = RETRO_SAVE_STATE_NOT_IN_STATE;
+      item->write_timing = RETRO_SAVE_WRITE_THROUGH;
+   }
+   if (has_whdsaves)
+   {
+      item = &items[count++];
+      item->id = "whdsaves";
+      item->label = "WHDLoad saves";
+      item->storage = RETRO_SAVE_STORAGE_CORE_FOLDER;
+      item->scope = RETRO_SAVE_SCOPE_SHARED;
+      item->scope_key = "whdload";
+      item->path = whdsaves_path;
+      item->root = RETRO_SAVE_ROOT_ABSOLUTE;
+      item->flags = whdsaves_unload ? (puae_save_frontend.item_flags & RETRO_SAVE_FLAG_UNLOAD_WRITES) : 0;
+      item->legacy_memory = RETRO_SAVE_NO_LEGACY_MEMORY;
+      item->role = RETRO_SAVE_ROLE_PROGRESS;
+      item->state_relation = RETRO_SAVE_STATE_NOT_IN_STATE;
+      item->write_timing = whdsaves_unload ? RETRO_SAVE_WRITE_AT_UNLOAD : RETRO_SAVE_WRITE_THROUGH;
+   }
+
+   iface.interface_version = RETRO_SAVE_INTERFACE_VERSION;
+   iface.item_size = sizeof(items[0]);
+   iface.num_items = count;
+   iface.items = count ? items : NULL;
+
+   puae_save_registered_once = true;
+   puae_save_last_has_floppy = has_floppy;
+   puae_save_last_has_whdsaves = has_whdsaves;
+   puae_save_last_whdsaves_unload = whdsaves_unload;
+   if (has_whdsaves)
+      strlcpy(puae_save_last_whdsaves_path, whdsaves_path, sizeof(puae_save_last_whdsaves_path));
+   else
+      puae_save_last_whdsaves_path[0] = '\0';
+
+   environ_cb(RETRO_ENVIRONMENT_SET_SAVE_INTERFACE, &iface);
+}
+
+static void puae_refresh_save_items(void)
+{
+   if (puae_execution_phase_is_speculative())
+      return;
+   puae_refresh_save_items_inner();
+}
+#endif
+
 bool retro_load_game(const struct retro_game_info *info)
 {
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+   struct retro_save_frontend_interface frontend = {0};
+   bool save_api;
+#endif
+
    retro_release_whdload_private_directory();
+   puae_reset_save_item_state();
    puae_save_readonly = false;
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+   frontend.interface_version = RETRO_SAVE_INTERFACE_VERSION;
+   frontend.storage_kinds = RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_IN_CONTENT)
+      | RETRO_SAVE_STORAGE_BIT(RETRO_SAVE_STORAGE_CORE_FOLDER);
+   frontend.item_flags = RETRO_SAVE_FLAG_CONTAINS_CONTENT
+      | RETRO_SAVE_FLAG_UNLOAD_WRITES;
+   save_api = environ_cb(RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE, &frontend);
+   if (save_api)
+      puae_save_readonly = frontend.instance != RETRO_SAVE_INSTANCE_PRIMARY;
+#endif
    /* Pixel format */
    if (!pix_bytes_initialized)
    {
@@ -9075,11 +9243,22 @@ bool retro_load_game(const struct retro_game_info *info)
    };
 
    environ_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &mmap);
+#ifdef RETRO_ENVIRONMENT_GET_SAVE_FRONTEND_INTERFACE
+   if (save_api && frontend.interface_version == RETRO_SAVE_INTERFACE_VERSION)
+   {
+      puae_save_frontend = frontend;
+      if (info && info->path)
+         strlcpy(puae_save_orig_content_path, info->path, sizeof(puae_save_orig_content_path));
+      puae_save_api_active = true;
+      puae_refresh_save_items();
+   }
+#endif
    return true;
 }
 
 void retro_unload_game(void)
 {
+   puae_reset_save_item_state();
    puae_speculative_discard();
    /* Ensure WHDLoad saves are written with write cache enabled */
    whdload_quitkey();
@@ -9192,8 +9371,8 @@ bool retro_unserialize(const void *data_, size_t size)
             unsigned frame_counter = 0;
             unsigned max_frames    = 50;
 
-            puae_speculative_discard();
             zfile_fseek(retro_deserialize_file, 0, SEEK_SET);
+            puae_speculative_discard();
             savestate_state = STATE_DORESTORE;
 
             /* For correct operation of the frontend,
@@ -9222,6 +9401,7 @@ bool retro_unserialize(const void *data_, size_t size)
             }
             libretro_runloop_active = true;
             puae_speculative_discard();
+            puae_refresh_save_items();
 
             /* If the above while loop times out, then
              * everything is completely broken. We cannot

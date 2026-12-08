@@ -77,6 +77,7 @@ int disk_debug_track = -1;
 
 #ifdef __LIBRETRO__
 #include "libretro-core.h"
+#include "encodings/utf.h"
 extern bool opt_floppy_write_redirect;
 extern bool puae_save_readonly;
 extern bool puae_execution_phase_is_speculative(void);
@@ -3232,6 +3233,57 @@ static void drive_write_data (drive * drv)
 	}
 	drv->tracktiming[0] = 0;
 }
+
+#ifdef __LIBRETRO__
+static bool puae_paths_equal(const TCHAR *zfile_name, const char *utf8_path)
+{
+	const char *cmp_name = zfile_name;
+#if defined(_WIN32) && !defined(USE_LIBRETRO_VFS)
+	char *utf8_name = local_to_utf8_string_alloc(zfile_name);
+	if (utf8_name)
+		cmp_name = utf8_name;
+#endif
+	bool equal;
+#ifdef _WIN32
+	const unsigned char *a = (const unsigned char *)cmp_name;
+	const unsigned char *b = (const unsigned char *)utf8_path;
+	while (*a && *b) {
+		unsigned char ca = *a == '\\' ? '/' : ((*a >= 'A' && *a <= 'Z') ? (unsigned char)(*a + ('a' - 'A')) : *a);
+		unsigned char cb = *b == '\\' ? '/' : ((*b >= 'A' && *b <= 'Z') ? (unsigned char)(*b + ('a' - 'A')) : *b);
+		if (ca != cb)
+			break;
+		a++;
+		b++;
+	}
+	equal = (*a == '\0' && *b == '\0');
+#else
+	equal = strcmp(cmp_name, utf8_path) == 0;
+#endif
+#if defined(_WIN32) && !defined(USE_LIBRETRO_VFS)
+	free(utf8_name);
+#endif
+	return equal;
+}
+
+bool puae_writable_direct_adf(const char *path)
+{
+	drive *drv = &floppy[0];
+	const TCHAR *name;
+	bool writable_type = drv->filetype == ADF_NORMAL
+		|| drv->filetype == ADF_NORMAL_HEADER
+		|| drv->filetype == ADF_EXT2
+		|| drv->filetype == ADF_PCDOS;
+	if (!path || !drv->diskfile || !writable_type
+		|| drive_writeprotected(drv) || opt_floppy_write_redirect
+		|| drv->writediskfile || zfile_iscompressed(drv->diskfile))
+		return false;
+	if ((drv->filetype == ADF_NORMAL || drv->filetype == ADF_NORMAL_HEADER)
+		&& drv->ddhd > 1 && currprefs.floppyslots[0].dfxtype != DRV_35_HD)
+		return false;
+	name = zfile_getname(drv->diskfile);
+	return name && puae_paths_equal(name, path);
+}
+#endif
 
 static void drive_eject (drive * drv)
 {
