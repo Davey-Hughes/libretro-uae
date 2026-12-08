@@ -130,7 +130,7 @@ void fsdb_clean_dir (a_inode *dir)
 	FILE *f;
 	off_t pos1 = 0, pos2;
 
-	if (!dir->nname)
+	if (filesys_host_mutations_blocked() || puae_execution_phase_is_replay() || !dir->nname)
 		return;
 	n = build_nname (dir->nname, FSDB_FILE);
 	f = uae_tfopen (n, _T("r+b"));
@@ -188,7 +188,7 @@ a_inode *fsdb_lookup_aino_aname (a_inode *base, const TCHAR *aname)
 {
 	FILE *f;
 
-	f = get_fsdb (base, _T("r+b"));
+	f = get_fsdb (base, _T("rb"));
 	if (f == 0) {
 		if (currprefs.filesys_custom_uaefsdb && (base->volflags & MYVOLUMEINFO_STREAMS))
 			return custom_fsdb_lookup_aino_aname (base, aname);
@@ -217,7 +217,7 @@ a_inode *fsdb_lookup_aino_nname (a_inode *base, const TCHAR *nname)
 	FILE *f;
 	char *s;
 
-	f = get_fsdb (base, _T("r+b"));
+	f = get_fsdb (base, _T("rb"));
 	if (f == 0) {
 		if (currprefs.filesys_custom_uaefsdb && (base->volflags & MYVOLUMEINFO_STREAMS))
 			return custom_fsdb_lookup_aino_nname (base, nname);
@@ -245,7 +245,7 @@ int fsdb_used_as_nname (a_inode *base, const TCHAR *nname)
 	FILE *f;
 	uae_u8 buf[1 + 4 + 257 + 257 + 81];
 
-	f = get_fsdb (base, _T("r+b"));
+	f = get_fsdb (base, _T("rb"));
 	if (f == 0) {
 		if (currprefs.filesys_custom_uaefsdb && (base->volflags & MYVOLUMEINFO_STREAMS))
 			return custom_fsdb_used_as_nname (base, nname);
@@ -283,10 +283,9 @@ static int needs_dbentry (a_inode *aino)
 	return _tcscmp (nn_begin, aino->aname) != 0;
 }
 
-static void write_aino (FILE *f, a_inode *aino)
+static void fill_aino_buf (uae_u8 *buf, a_inode *aino)
 {
-	uae_u8 buf[1 + 4 + 257 + 257 + 81] = { 0 };
-
+	memset (buf, 0, 1 + 4 + 257 + 257 + 81);
 	buf[0] = aino->needs_dbentry ? 1 : 0;
 	do_put_mem_long ((uae_u32 *)(buf + 1), aino->amigaos_mode);
 	ua_copy ((char*)buf + 5, 256, aino->aname);
@@ -295,6 +294,13 @@ static void write_aino (FILE *f, a_inode *aino)
 	buf[5 + 257 + 256] = '\0';
 	ua_copy ((char*)buf + 5 + 2 * 257, 80, aino->comment ? aino->comment : _T(""));
 	buf[5 + 2 * 257 + 80] = '\0';
+}
+
+static void write_aino (FILE *f, a_inode *aino)
+{
+	uae_u8 buf[1 + 4 + 257 + 257 + 81];
+
+	fill_aino_buf (buf, aino);
 	aino->db_offset = ftell (f);
 	fwrite (buf, 1, sizeof buf, f);
 	aino->has_dbentry = aino->needs_dbentry;
@@ -311,6 +317,9 @@ void fsdb_dir_writeback (a_inode *dir)
 	a_inode *aino;
 	uae_u8 *tmpbuf;
 	int size, i;
+
+	if (filesys_host_mutations_blocked())
+		return;
 
 	TRACE ((_T("fsdb writeback %s\n"), dir->aname));
 	/* First pass: clear dirty bits where unnecessary, and see if any work
@@ -333,6 +342,12 @@ void fsdb_dir_writeback (a_inode *dir)
 			changes_needed = 1;
 	}
 	if (! entries_needed) {
+		if (puae_execution_phase_is_replay()) {
+			FILE *rf = get_fsdb (dir, _T("rb"));
+			if (!rf)
+				return;
+			fclose (rf);
+		}
 		kill_fsdb (dir);
 		TRACE ((_T("fsdb removed\n")));
 		return;
@@ -341,6 +356,64 @@ void fsdb_dir_writeback (a_inode *dir)
 	if (! changes_needed) {
 		TRACE ((_T("not modified\n")));
 		return;
+	}
+
+	if (puae_execution_phase_is_replay()) {
+		FILE *rf = get_fsdb (dir, _T("rb"));
+		if (rf) {
+			int rsize, rec_size = 1 + 4 + 257 + 257 + 81;
+			uae_u8 *rbuf = 0;
+			bool all_same = true;
+			fseek (rf, 0, SEEK_END);
+			rsize = ftell (rf);
+			fseek (rf, 0, SEEK_SET);
+			if (rsize > 0) {
+				rbuf = (uae_u8*)malloc (rsize);
+				if (rbuf && (int)fread (rbuf, 1, rsize, rf) == rsize) {
+					for (aino = dir->child; aino; aino = aino->sibling) {
+						uae_u8 expected[1 + 4 + 257 + 257 + 81];
+						int off = -1;
+						if (!aino->dirty)
+							continue;
+						if (aino->has_dbentry && aino->db_offset >= 0 && aino->db_offset + rec_size <= rsize) {
+							off = aino->db_offset;
+						} else {
+							for (i = 0; i + rec_size <= rsize; i += rec_size) {
+								TCHAR *s = au ((char*)rbuf + i + 5);
+								bool match = !_tcscmp (s, aino->aname);
+								xfree (s);
+								if (match) {
+									off = i;
+									break;
+								}
+							}
+						}
+						fill_aino_buf (expected, aino);
+						if (off < 0 || memcmp (rbuf + off, expected, sizeof expected) != 0) {
+							all_same = false;
+							break;
+						}
+						if (aino->needs_dbentry)
+							aino->db_offset = off;
+					}
+				} else {
+					all_same = false;
+				}
+			} else {
+				all_same = false;
+			}
+			fclose (rf);
+			xfree (rbuf);
+			if (all_same) {
+				for (aino = dir->child; aino; aino = aino->sibling) {
+					if (aino->dirty) {
+						aino->dirty = 0;
+						aino->has_dbentry = aino->needs_dbentry;
+					}
+				}
+				return;
+			}
+		}
 	}
 
 	f = get_fsdb (dir, _T("r+b"));

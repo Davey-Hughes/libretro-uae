@@ -32,6 +32,8 @@ extern char retro_save_directory[RETRO_PATH_MAX];
 extern bool retro_disk_set_image_index(unsigned index);
 extern bool retro_disk_set_eject_state(bool ejected);
 extern bool opt_floppy_multidrive;
+extern bool puae_save_readonly;
+extern bool puae_execution_phase_is_speculative(void);
 extern char full_path[RETRO_PATH_MAX];
 extern void display_current_image(const char *image, bool inserted);
 
@@ -503,11 +505,19 @@ static bool dc_add_m3u_save_disk(
    /* Check gzipped save disk */
    if (!save_disk_exists)
    {
-      dc_save_disk_uncompress(save_disk_path);
+      if (puae_save_readonly || puae_execution_phase_is_speculative())
+      {
+         size_t path_length = strlen(save_disk_path);
+         if (path_length + sizeof(".gz") > sizeof(save_disk_path))
+            return false;
+         memcpy(save_disk_path + path_length, ".gz", sizeof(".gz"));
+      }
+      else
+         dc_save_disk_uncompress(save_disk_path);
       save_disk_exists = path_is_valid(save_disk_path);
    }
 
-   if (file_check)
+   if (file_check || ((puae_save_readonly || puae_execution_phase_is_speculative()) && !save_disk_exists))
       return save_disk_exists;
 
    /* ...if not, create a new one */
@@ -553,8 +563,7 @@ static bool dc_add_m3u_save_disk(
       snprintf(save_disk_label, 64, "%s %u",
             M3U_SAVEDISK_LABEL, index);
 
-      dc_add_file(dc, save_disk_path, save_disk_label);
-      return true;
+      return dc_add_file(dc, save_disk_path, save_disk_label);
    }
 
    return false;
@@ -568,11 +577,12 @@ bool dc_save_disk_toggle(dc_storage* dc, bool file_check, bool select)
    if (file_check)
       return dc_add_m3u_save_disk(dc, full_path, retro_save_directory, NULL, 0, true);
 
-   dc_add_m3u_save_disk(dc, full_path, retro_save_directory, NULL, 0, false);
+   if (!dc_add_m3u_save_disk(dc, full_path, retro_save_directory, NULL, 0, false))
+      return false;
 
    if (select)
    {
-      unsigned save_disk_index = 0;
+      unsigned save_disk_index = dc->count;
       unsigned index = 0;
       char save_disk_label[64] = {0};
 
@@ -581,8 +591,11 @@ bool dc_save_disk_toggle(dc_storage* dc, bool file_check, bool select)
 
       /* Scan for save disk index */
       for (index = 0; index < dc->count; index++)
-         if (!strcmp(dc->labels[index], save_disk_label))
+         if (dc->labels[index] && !strcmp(dc->labels[index], save_disk_label))
             save_disk_index = index;
+
+      if (save_disk_index == dc->count)
+         return false;
 
       /* Remember previous index */
       if (dc->index != save_disk_index)
@@ -783,7 +796,7 @@ void dc_parse_m3u(dc_storage* dc, const char* m3u_file, const char* save_dir)
          if (dc_add_m3u_save_disk(
                dc, m3u_file, save_dir,
                disk_name, save_disk_index,
-               false))
+               false) || puae_save_readonly)
             save_disk_index++;
 
          /* Clean up */
@@ -857,6 +870,7 @@ enum dc_image_type dc_get_image_type(const char* filename)
 
    /* Floppy image */
    if (strendswith(filename, "adf") ||
+       strendswith(filename, ".adf.gz") ||
        strendswith(filename, "adz") ||
        strendswith(filename, "fdi") ||
        strendswith(filename, "dms") ||

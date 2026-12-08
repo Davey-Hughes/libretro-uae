@@ -43,6 +43,7 @@
 #include "dongle.h"
 #include "inputrecord.h"
 #include "uae/ppc.h"
+#include "filesys.h"
 #include "rommgr.h"
 #include "scsi.h"
 #include "rtc.h"
@@ -2730,42 +2731,57 @@ static uae_u8 getclockreg(int addr, struct tm *ct)
 
 static void write_battclock(void)
 {
-	if (!currprefs.rtcfile[0] || currprefs.cs_rtc == 0)
-		return;
+	uae_u8 buf[16 + RF5C01A_RAM_SIZE * 2];
+	size_t len = 16;
+	struct tm *ct;
+	time_t t;
+	uae_u8 od;
+	int i;
 	TCHAR path[MAX_DPATH];
+	struct zfile *f;
+
+	if (!currprefs.rtcfile[0] || currprefs.cs_rtc == 0 || filesys_host_mutations_blocked())
+		return;
+	t = time(0) + currprefs.cs_rtc_adjust;
+	ct = localtime(&t);
+	if (currprefs.cs_rtc == 2) {
+		od = rtc_ricoh.clock_control_d;
+		rtc_ricoh.clock_control_d &= ~3;
+	} else {
+		od = rtc_msm.clock_control_d;
+	}
+	for (i = 0; i < 13; i++)
+		buf[i] = getclockreg(i, ct);
+	if (currprefs.cs_rtc == 2) {
+		rtc_ricoh.clock_control_d = od;
+		buf[13] = rtc_ricoh.clock_control_d;
+		buf[14] = rtc_ricoh.clock_control_e;
+		buf[15] = rtc_ricoh.clock_control_f;
+		memcpy(buf + 16, rtc_ricoh.rtc_alarm, RF5C01A_RAM_SIZE);
+		memcpy(buf + 16 + RF5C01A_RAM_SIZE, rtc_ricoh.rtc_memory, RF5C01A_RAM_SIZE);
+		len += RF5C01A_RAM_SIZE * 2;
+	} else {
+		rtc_msm.clock_control_d = od;
+		buf[13] = rtc_msm.clock_control_d;
+		buf[14] = rtc_msm.clock_control_e;
+		buf[15] = rtc_msm.clock_control_f;
+	}
 	cfgfile_resolve_path_out_load(currprefs.rtcfile, path, MAX_DPATH, PATH_ROM);
-	struct zfile *f = zfile_fopen_2x(path, _T("wb"));
+	if (puae_execution_phase_is_replay()) {
+		f = zfile_fopen_2x(path, _T("rb"));
+		if (f) {
+			uae_u8 existing[16 + RF5C01A_RAM_SIZE * 2];
+			bool same = zfile_size(f) == (uae_s64)len
+				&& zfile_fread(existing, 1, len, f) == len
+				&& memcmp(existing, buf, len) == 0;
+			zfile_fclose(f);
+			if (same)
+				return;
+		}
+	}
+	f = zfile_fopen_2x(path, _T("wb"));
 	if (f) {
-		struct tm *ct;
-		time_t t = time(0);
-		t += currprefs.cs_rtc_adjust;
-		ct = localtime(&t);
-		uae_u8 od;
-		if (currprefs.cs_rtc == 2) {
-			od = rtc_ricoh.clock_control_d;
-			rtc_ricoh.clock_control_d &= ~3;
-		} else {
-			od = rtc_msm.clock_control_d;
-		}
-		for (int i = 0; i < 13; i++) {
-			uae_u8 v = getclockreg(i, ct);
-			zfile_fwrite(&v, 1, 1, f);
-		}
-		if (currprefs.cs_rtc == 2) {
-			rtc_ricoh.clock_control_d = od;
-			zfile_fwrite(&rtc_ricoh.clock_control_d, 1, 1, f);
-			zfile_fwrite(&rtc_ricoh.clock_control_e, 1, 1, f);
-			zfile_fwrite(&rtc_ricoh.clock_control_f, 1, 1, f);
-		} else {
-			rtc_msm.clock_control_d = od;
-			zfile_fwrite(&rtc_msm.clock_control_d, 1, 1, f);
-			zfile_fwrite(&rtc_msm.clock_control_e, 1, 1, f);
-			zfile_fwrite(&rtc_msm.clock_control_f, 1, 1, f);
-		}
-		if (currprefs.cs_rtc == 2) {
-			zfile_fwrite(rtc_ricoh.rtc_alarm, RF5C01A_RAM_SIZE, 1, f);
-			zfile_fwrite(rtc_ricoh.rtc_memory, RF5C01A_RAM_SIZE, 1, f);
-		}
+		zfile_fwrite(buf, 1, len, f);
 		zfile_fclose(f);
 	}
 }

@@ -46,6 +46,7 @@
 #include "pci_hw.h"
 #include "devices.h"
 #include "audio.h"
+#include "filesys.h"
 
 #ifdef WITH_X86
 
@@ -784,6 +785,8 @@ static void floppy_format(struct x86_bridge *xb, bool real)
 	int head = pcf->head;
 	int cyl = pcf->cyl;
 	if (valid_floppy && fr.img) {
+		if (filesys_host_mutations_blocked())
+			fr.wrprot = true;
 		// TODO: CHRN values totally ignored
 		pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
 		uae_u8 buf[512];
@@ -816,8 +819,19 @@ static void floppy_format(struct x86_bridge *xb, bool real)
 			write_log(_T("Floppy%d %d/%d: C=%d H=%d R=%d N=%d\n"), floppy_num, i, fr.secs, cx, hx, rx, nx);
 #endif
 			if (real) {
-				zfile_fseek(fr.img, (pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512, SEEK_SET);
-				zfile_fwrite(buf, 1, 512, fr.img);
+				uae_s64 foff = (uae_s64)(pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512;
+				bool skip = false;
+				if (puae_execution_phase_is_replay()) {
+					uae_u8 existing[512];
+					zfile_fseek(fr.img, foff, SEEK_SET);
+					skip = zfile_fread(existing, 1, 512, fr.img) == 512
+						&& memcmp(existing, buf, 512) == 0;
+				}
+				if (!skip) {
+					zfile_fseek(fr.img, foff, SEEK_SET);
+					zfile_fwrite(buf, 1, 512, fr.img);
+					zfile_fseek(fr.img, 0, SEEK_CUR);
+				}
 			}
 			pcf->sector++;
 		}
@@ -872,6 +886,8 @@ static void floppy_write(struct x86_bridge *xb, bool real)
 			floppy_status[0] |= 0x40; // abnormal termination
 			floppy_status[2] |= 0x20; // wrong cylinder
 		} else if (fr.img) {
+			if (filesys_host_mutations_blocked())
+				fr.wrprot = true;
 			int end = 0;
 			pcf->sector = floppy_cmd[4] - 1;
 			pcf->head = (floppy_cmd[1] & 4) ? 1 : 0;
@@ -915,8 +931,19 @@ static void floppy_write(struct x86_bridge *xb, bool real)
 				if (end < 0)
 					break;
 				if (real) {
-					zfile_fseek(fr.img, (pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512, SEEK_SET);
-					zfile_fwrite(buf, 1, 512, fr.img);
+					uae_s64 foff = (uae_s64)(pcf->cyl * fr.secs * fr.heads + pcf->head * fr.secs + pcf->sector) * 512;
+					bool skip = false;
+					if (puae_execution_phase_is_replay()) {
+						uae_u8 existing[512];
+						zfile_fseek(fr.img, foff, SEEK_SET);
+						skip = zfile_fread(existing, 1, 512, fr.img) == 512
+							&& memcmp(existing, buf, 512) == 0;
+					}
+					if (!skip) {
+						zfile_fseek(fr.img, foff, SEEK_SET);
+						zfile_fwrite(buf, 1, 512, fr.img);
+						zfile_fseek(fr.img, 0, SEEK_CUR);
+					}
 				}
 				pcf->sector++;
 				if (pcf->sector == eot) {
@@ -3258,9 +3285,18 @@ static void x86_bridge_reset(int hardreset)
 			xfree(xb->ne2000_isa_board_state);
 			xb->ne2000_isa_board_state = NULL;
 		}
-		if (xb->cmosfile) {
-			zfile_fseek(xb->cmosfile, 0, SEEK_SET);
-			zfile_fwrite(nvrram, 1, xb->cmossize, xb->cmosfile);
+		if (xb->cmosfile && !filesys_host_mutations_blocked()) {
+			bool skip = false;
+			if (puae_execution_phase_is_replay() && xb->cmossize > 0 && xb->cmossize <= (int)sizeof(nvrram)) {
+				uae_u8 existing[sizeof(nvrram)];
+				zfile_fseek(xb->cmosfile, 0, SEEK_SET);
+				skip = zfile_fread(existing, 1, xb->cmossize, xb->cmosfile) == (size_t)xb->cmossize
+					&& memcmp(existing, nvrram, xb->cmossize) == 0;
+			}
+			if (!skip) {
+				zfile_fseek(xb->cmosfile, 0, SEEK_SET);
+				zfile_fwrite(nvrram, 1, xb->cmossize, xb->cmosfile);
+			}
 		}
 		if (xb->audstream) {
 			audio_enable_stream(false, xb->audstream, 0, NULL, NULL);
@@ -4008,15 +4044,21 @@ bool x86_bridge_init(struct autoconfig_info *aci, uae_u32 romtype, int type)
 		AT = 1;
 		nvr_device.init();
 		TCHAR path[MAX_DPATH];
+		bool writes_blocked = filesys_host_writes_blocked();
+		bool mutations_blocked = filesys_host_mutations_blocked();
 		cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
 		xb->cmossize = xb->type == TYPE_2386 ? 192 : 64;
-		xb->cmosfile = zfile_fopen_2(path, _T("rb+"));
-		if (!xb->cmosfile) {
-			xb->cmosfile = zfile_fopen_2(path, _T("wb"));
+		xb->cmosfile = zfile_fopen_2(path, writes_blocked ? _T("rb") : _T("rb+"));
+		if (!xb->cmosfile && !mutations_blocked) {
+			xb->cmosfile = zfile_fopen_2(path, _T("wb+"));
 		}
 		memset(nvrram, 0, sizeof nvrram);
 		if (xb->cmosfile) {
 			zfile_fread(nvrram, 1, xb->cmossize, xb->cmosfile);
+			if (writes_blocked) {
+				zfile_fclose(xb->cmosfile);
+				xb->cmosfile = NULL;
+			}
 		}
 		loadnvr();
 		nvrmask = 127;

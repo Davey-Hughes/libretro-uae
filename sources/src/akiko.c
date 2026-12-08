@@ -166,6 +166,7 @@
 #include "debug.h"
 #include "rommgr.h"
 #include "devices.h"
+#include "filesys.h"
 
 #define AKIKO_DEBUG_IO 1
 #define AKIKO_DEBUG_IO_CMD 1
@@ -202,6 +203,13 @@ extern uae_u8 *cubo_nvram;
 
 static void nvram_read (void)
 {
+	bool writes_blocked = false;
+	bool mutations_blocked;
+#ifdef __LIBRETRO__
+	extern bool puae_save_readonly;
+	writes_blocked = puae_save_readonly;
+#endif
+	mutations_blocked = filesys_host_mutations_blocked();
 	cubo_nvram = NULL;
 	zfile_fclose(cd32_flashfile);
 	cd32_flashfile = NULL;
@@ -223,16 +231,24 @@ static void nvram_read (void)
 		cubo_nvram = cd32_nvram + currprefs.cs_cd32nvram_size;
 	}
 	TCHAR path[MAX_DPATH];
+	struct zfile *f;
 	cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
-	cd32_flashfile = zfile_fopen (path, _T("rb+"), ZFD_NORMAL);
-	if (!cd32_flashfile)
-		cd32_flashfile = zfile_fopen (path, _T("wb"), 0);
-	if (cd32_flashfile) {
-		size_t size = zfile_fread(cd32_nvram, 1, currprefs.cs_cd32nvram_size, cd32_flashfile);
+	f = zfile_fopen (path, writes_blocked ? _T("rb") : _T("rb+"), ZFD_NORMAL);
+	if (!f && !mutations_blocked)
+		f = zfile_fopen (path, _T("wb+"), 0);
+	if (f) {
+		size_t size = zfile_fread(cd32_nvram, 1, currprefs.cs_cd32nvram_size, f);
 		if (size == currprefs.cs_cd32nvram_size && maxlen > currprefs.cs_cd32nvram_size)
-			size += zfile_fread(cubo_nvram, 1, maxlen - currprefs.cs_cd32nvram_size, cd32_flashfile);
-		if (size < maxlen)
-			zfile_fwrite(cd32_nvram + size, 1, maxlen - size, cd32_flashfile);
+			size += zfile_fread(cubo_nvram, 1, maxlen - currprefs.cs_cd32nvram_size, f);
+		if (writes_blocked)
+			zfile_fclose(f);
+		else {
+			if (!mutations_blocked && size < maxlen) {
+				zfile_fwrite(cd32_nvram + size, 1, maxlen - size, f);
+				zfile_fseek(f, 0, SEEK_CUR);
+			}
+			cd32_flashfile = f;
+		}
 	}
 	cd32_eeprom = eeprom_new(cd32_nvram, currprefs.cs_cd32nvram_size, cd32_flashfile);
 }
@@ -2134,6 +2150,15 @@ static void akiko_free(void)
 	akiko_inited = false;
 }
 
+static void akiko_exit(void)
+{
+	akiko_free();
+	eeprom_free(cd32_eeprom);
+	cd32_eeprom = NULL;
+	zfile_fclose(cd32_flashfile);
+	cd32_flashfile = NULL;
+}
+
 int akiko_init(void)
 {
 	akiko_free();
@@ -2161,7 +2186,7 @@ int akiko_init(void)
 		device_add_rethink(rethink_akiko);
 	}
 
-	device_add_exit(akiko_free, NULL);
+	device_add_exit(akiko_exit, NULL);
 
 	return 1;
 }

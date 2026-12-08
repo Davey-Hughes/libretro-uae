@@ -316,31 +316,72 @@ static bool state_archive_relative_valid(const char *relative)
 	return true;
 }
 
-static bool state_resolve_archive_utf8(const char *path, int type, char *local)
+static bool state_is_sep(char c)
 {
-	size_t root_len = strlen(retro_temp_root);
+#ifdef _WIN32
+	return c == '/' || c == '\\';
+#else
+	return c == DIR_SEP_CHR;
+#endif
+}
+
+static bool state_match_archive_root(const char *path, const char *root,
+	bool allow_legacy, const char **relative_out, bool *staged_out)
+{
+	size_t root_len;
+	bool root_has_sep;
 	const char *relative;
 	const char *slot;
-	bool had_extraction = retro_temp_directory[0] != '\0';
-	bool staged = false;
-	bool acquired = false;
 
-	if (!root_len || strncmp(path, retro_temp_root, root_len) || path[root_len] != DIR_SEP_CHR)
+	if (!root || !root[0])
+		return false;
+	root_len = strlen(root);
+	root_has_sep = root_len > 0 && state_is_sep(root[root_len - 1]);
+	if (strncmp(path, root, root_len))
+		return false;
+	if (!root_has_sep && !state_is_sep(path[root_len]))
 		return false;
 
-	relative = path + root_len;
+	relative = root_has_sep ? (path + root_len - 1) : (path + root_len);
 	slot = relative + 1;
 	if (!strncmp(slot, "puae-", 5)) {
 		const char *number = slot + 5;
 		const char *leaf = number + strspn(number, "0123456789");
-		const char prefix[] = DIR_SEP_STR "TEMP";
-		size_t prefix_len = sizeof(prefix) - 1;
-
-		if (leaf != number && !strncmp(leaf, prefix, prefix_len)
-			&& (!leaf[prefix_len] || leaf[prefix_len] == DIR_SEP_CHR)) {
-			relative = leaf + prefix_len;
-			staged = true;
+		if (leaf != number && *leaf == '-') {
+			const char *slot_num = leaf + 1;
+			const char *slot_end = slot_num + strspn(slot_num, "0123456789");
+			if (slot_end != slot_num)
+				leaf = slot_end;
 		}
+		if (leaf != number && state_is_sep(leaf[0]) && !strncmp(leaf + 1, "TEMP", 4)
+			&& (!leaf[5] || state_is_sep(leaf[5]))) {
+			*relative_out = leaf + 5;
+			*staged_out = true;
+			return true;
+		}
+	}
+
+	if (!allow_legacy)
+		return false;
+	*relative_out = relative;
+	*staged_out = false;
+	return true;
+}
+
+static bool state_resolve_archive_utf8(const char *path, int type, char *local)
+{
+	char priv_root[RETRO_PATH_MAX];
+	const char *relative = NULL;
+	bool had_extraction = retro_temp_directory[0] != '\0';
+	bool staged = false;
+	bool acquired = false;
+
+	if (!state_match_archive_root(path, retro_temp_root, true, &relative, &staged)) {
+		const char *priv = retro_private_temp_root[0] ? retro_private_temp_root : NULL;
+		if (!priv && retro_get_private_temp_root(priv_root, sizeof(priv_root)))
+			priv = priv_root;
+		if (!state_match_archive_root(path, priv, false, &relative, &staged))
+			return false;
 	}
 
 	/* Legacy states used the shared path. Prefer a real file there. */

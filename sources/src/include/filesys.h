@@ -123,6 +123,40 @@ struct hd_hardfiledata {
 struct uaedev_mount_info;
 extern struct uaedev_mount_info options_mountinfo;
 
+STATIC_INLINE bool filesys_host_writes_blocked(void)
+{
+#ifdef __LIBRETRO__
+	extern bool puae_save_readonly;
+	return puae_save_readonly;
+#else
+	return false;
+#endif
+}
+
+#ifdef __LIBRETRO__
+extern bool puae_execution_phase_is_speculative(void);
+extern bool puae_execution_phase_is_replay(void);
+#else
+STATIC_INLINE bool puae_execution_phase_is_speculative(void)
+{
+	return false;
+}
+STATIC_INLINE bool puae_execution_phase_is_replay(void)
+{
+	return false;
+}
+#endif
+
+STATIC_INLINE bool filesys_host_mutations_blocked(void)
+{
+	return filesys_host_writes_blocked() || puae_execution_phase_is_speculative();
+}
+
+STATIC_INLINE bool hdf_is_readonly(const struct hardfiledata *hfd)
+{
+	return hfd->ci.readonly || filesys_host_writes_blocked();
+}
+
 extern struct hardfiledata *get_hardfile_data(int nr);
 extern struct hardfiledata *get_hardfile_data_controller(int nr);
 #define FILESYS_MAX_BLOCKSIZE 8192
