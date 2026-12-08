@@ -423,6 +423,8 @@ typedef struct key {
 	int dosmode;
 	int createmode;
 	int notifyactive;
+	bool replay_newfile;
+	uae_u64 replay_max_pos;
 	struct lockrecord *record;
 } Key;
 
@@ -1731,7 +1733,7 @@ static struct fs_filehandle *fs_openfile (Unit *u, a_inode *aino, int flags)
 		if (fsf->zf)
 			return fsf;
 	} else if (fsf->fstype == FS_DIRECTORY) {
-		if (filesys_host_writes_blocked()
+		if (filesys_host_mutations_blocked()
 			&& (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND))) {
 			errno = EROFS;
 			xfree (fsf);
@@ -1773,8 +1775,25 @@ static unsigned int fs_read (struct fs_filehandle *fsf, void *b, unsigned int si
 }
 static unsigned int fs_write (struct fs_filehandle *fsf, void *b, unsigned int size)
 {
-	if (fsf->fstype == FS_DIRECTORY)
+	if (fsf->fstype == FS_DIRECTORY) {
+		if (filesys_host_mutations_blocked())
+			return 0;
+		if (puae_execution_phase_is_replay() && size > 0) {
+			uae_s64 pos = my_lseek (fsf->of, 0, SEEK_CUR);
+			if (pos >= 0) {
+				uae_u8 *existing = xmalloc (uae_u8, size);
+				if (existing) {
+					unsigned int got = my_read (fsf->of, existing, size);
+					bool same = got == size && memcmp (existing, b, size) == 0;
+					xfree (existing);
+					if (same)
+						return size;
+					my_lseek (fsf->of, pos, SEEK_SET);
+				}
+			}
+		}
 		return my_write (fsf->of, b, size);
+	}
 	return 0;
 }
 
@@ -1815,12 +1834,16 @@ static uae_s64 key_filesize(Key *k)
 {
 	if (k->aino->vfso)
 		return k->aino->vfso->size;
+	if (k->replay_newfile)
+		return (uae_s64)k->replay_max_pos;
 	return fs_fsize64 (k->fd);
 }
 static uae_s64 key_seek(Key *k, uae_s64 offset, int whence)
 {
 	if (k->aino->vfso)
 		return k->file_pos;
+	if (k->replay_newfile && whence == SEEK_END)
+		return fs_lseek64 (k->fd, (uae_s64)k->replay_max_pos + offset, SEEK_SET);
 	return fs_lseek64 (k->fd, offset, whence);
 }
 
@@ -3475,6 +3498,11 @@ static bool is_writeprotected(Unit *unit)
 		|| unit->ui.readonly || unit->ui.locked || currprefs.harddrive_read_only;
 }
 
+static bool is_mutation_blocked(Unit *unit)
+{
+	return is_writeprotected(unit) || puae_execution_phase_is_speculative();
+}
+
 static void	do_info(TrapContext *ctx, Unit *unit, dpacket *packet, uaecptr info, bool disk_info)
 {
 	struct fs_usage fsu;
@@ -4193,8 +4221,16 @@ static bool get_statinfo(Unit *unit, a_inode *aino, struct mystat *statbuf)
 		ok = zfile_stat_archive (aino->nname, statbuf) != 0;
 	else if (unit->volflags & MYVOLUMEINFO_CDFS)
 		ok = isofs_stat (unit->ui.cdfs_superblock, aino->uniq_external, statbuf);
-	else
+	else {
+		Key *k;
 		my_stat (aino->nname, statbuf);
+		for (k = unit->keys; k; k = k->next) {
+			if (k->aino == aino && k->replay_newfile) {
+				statbuf->size = (uae_s64)k->replay_max_pos;
+				break;
+			}
+		}
+	}
 	return ok;
 }
 
@@ -4556,13 +4592,7 @@ static int exalldo(TrapContext *ctx, uaecptr exalldata, uae_u32 exalldatasize, u
 	char *x = NULL, *comment = NULL;
 	int ret = 0;
 
-	memset (&statbuf, 0, sizeof statbuf);
-	if (unit->volflags & MYVOLUMEINFO_ARCHIVE)
-		zfile_stat_archive (aino->nname, &statbuf);
-	else if (unit->volflags & MYVOLUMEINFO_CDFS)
-		isofs_stat (unit->ui.cdfs_superblock, aino->uniq_external, &statbuf);
-	else
-		my_stat (aino->nname, &statbuf);
+	get_statinfo (unit, aino, &statbuf);
 
 	if (aino->parent == 0) {
 		entrytype = ST_USERDIR;
@@ -5211,14 +5241,14 @@ static void do_find(TrapContext *ctx, Unit *unit, dpacket *packet, int mode, int
 			return;
 		}
 		if (create != 2) {
-			if ((((mode & aino->amigaos_mode) & A_FIBF_WRITE) != 0 || is_writeprotected(unit))
+			if ((((mode & aino->amigaos_mode) & A_FIBF_WRITE) != 0 || is_mutation_blocked(unit))
 				&& fallback)
 			{
 				mode &= ~A_FIBF_WRITE;
 			}
 			/* Kick 1.3 doesn't check read and write access bits - maybe it would be
 			* simpler just not to do that either. */
-			if ((mode & A_FIBF_WRITE) != 0 && is_writeprotected(unit)) {
+			if ((mode & A_FIBF_WRITE) != 0 && is_mutation_blocked(unit)) {
 				PUT_PCK_RES1 (packet, DOS_FALSE);
 				PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 				return;
@@ -5253,14 +5283,25 @@ static void do_find(TrapContext *ctx, Unit *unit, dpacket *packet, int mode, int
 
 	prepare_for_open (aino->nname);
 
+	bool replay_newfile = false;
 	if (!aino->vfso) {
 		openmode = (((mode & A_FIBF_READ) == 0 ? O_WRONLY
 			: (mode & A_FIBF_WRITE) == 0 ? O_RDONLY
 			: O_RDWR)
 			| (create ? O_CREAT : 0)
 			| (create == 2 ? O_TRUNC : 0));
-
-		fd = fs_openfile (unit, aino, openmode | O_BINARY);
+		if (create == 2 && puae_execution_phase_is_replay() && !aino_created) {
+			mode_t replay_mode = openmode & ~(O_TRUNC | O_CREAT);
+			if ((replay_mode & (O_RDONLY | O_WRONLY | O_RDWR)) == O_WRONLY)
+				replay_mode = (replay_mode & ~O_WRONLY) | O_RDWR;
+			fd = fs_openfile (unit, aino, replay_mode | O_BINARY);
+			if (fd != NULL)
+				replay_newfile = true;
+			else
+				fd = fs_openfile (unit, aino, openmode | O_BINARY);
+		} else {
+			fd = fs_openfile (unit, aino, openmode | O_BINARY);
+		}
 		if (fd == NULL) {
 			if (aino_created)
 				delete_aino (unit, aino);
@@ -5277,6 +5318,8 @@ static void do_find(TrapContext *ctx, Unit *unit, dpacket *packet, int mode, int
 	k->dosmode = mode;
 	k->createmode = create;
 	k->notifyactive = create ? 1 : 0;
+	k->replay_newfile = replay_newfile;
+	k->replay_max_pos = 0;
 
 	if (create && isvirtual)
 		fsdb_set_file_attrs (aino);
@@ -5335,7 +5378,7 @@ static void action_fh_from_lock(TrapContext *ctx, Unit *unit, dpacket *packet)
 		: O_RDWR));
 
 	/* the files on CD really can have the write-bit set.  */
-	if (is_writeprotected(unit))
+	if (is_mutation_blocked(unit))
 		openmode = O_RDONLY;
 
 	fd = fs_openfile (unit, aino, openmode | O_BINARY);
@@ -5366,7 +5409,7 @@ static void	action_find_input(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 static void	action_find_output(TrapContext *ctx, Unit *unit, dpacket *packet)
 {
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -5376,7 +5419,7 @@ static void	action_find_output(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 static void	action_find_write(TrapContext *ctx, Unit *unit, dpacket *packet)
 {
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -5389,6 +5432,8 @@ static void updatedirtime (a_inode *a1, int now)
 {
 	struct mystat statbuf;
 
+	if (filesys_host_mutations_blocked() || puae_execution_phase_is_replay())
+		return;
 	if (!a1->parent)
 		return;
 	if (!now) {
@@ -5407,9 +5452,16 @@ static void	action_end(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 	k = lookup_key (unit, GET_PCK_ARG1 (packet));
 	if (k != 0) {
+		if (k->replay_newfile && k->fd && !filesys_host_mutations_blocked()) {
+			uae_s64 cursize = fs_fsize64 (k->fd);
+			fs_closefile (k->fd);
+			k->fd = NULL;
+			if (cursize >= 0 && (uae_u64)cursize != k->replay_max_pos)
+				my_truncate(k->aino->nname, k->replay_max_pos);
+		}
 		if (k->notifyactive) {
 			notify_check(ctx, unit, k->aino);
-			if (!filesys_host_writes_blocked())
+			if (!filesys_host_mutations_blocked())
 				updatedirtime (k->aino, 1);
 		}
 		if (k->aino->elock)
@@ -5456,7 +5508,9 @@ static void	action_read(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 		filesize = key_filesize(k);
 		cur = k->file_pos;
-		if (size > filesize - cur)
+		if (cur >= filesize)
+			size = 0;
+		else if (size > filesize - cur)
 			size = (uae_u32)(filesize - cur);
 
 		if (size == 0) {
@@ -5565,7 +5619,7 @@ static void action_write(TrapContext *ctx, Unit *unit, dpacket *packet)
 	gui_flicker_led (UNIT_LED(unit), unit->unit, 2);
 	TRACE((_T("ACTION_WRITE(%s,0x%x,%d)\n"), k->aino->nname, addr, size));
 
-	if (is_writeprotected(unit) || k->aino->vfso) {
+	if (is_mutation_blocked(unit) || k->aino->vfso) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -5639,8 +5693,11 @@ static void action_write(TrapContext *ctx, Unit *unit, dpacket *packet)
 	PUT_PCK_RES1 (packet, actual);
 	if (actual != size)
 		PUT_PCK_RES2 (packet, dos_errno ());
-	if ((uae_s32)actual != -1)
+	if ((uae_s32)actual != -1) {
 		k->file_pos += actual;
+		if (k->replay_newfile && k->file_pos > k->replay_max_pos)
+			k->replay_max_pos = k->file_pos;
+	}
 
 	k->notifyactive = 1;
 }
@@ -5704,7 +5761,7 @@ static void	action_set_protect(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 	TRACE((_T("ACTION_SET_PROTECT(0x%x,\"%s\",0x%x)\n"), lock, bstr(ctx, unit, name), mask));
 
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -5744,7 +5801,7 @@ static void action_set_comment(TrapContext *ctx, Unit * unit, dpacket *packet)
 	a_inode *a;
 	int err;
 
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -5933,7 +5990,7 @@ static void	action_create_dir(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 	TRACE((_T("ACTION_CREATE_DIR(0x%x,\"%s\")\n"), lock, bstr(ctx, unit, name)));
 
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -5991,6 +6048,58 @@ static void	action_examine_fh(TrapContext *ctx, Unit *unit, dpacket *packet, boo
 	get_fileinfo(ctx, unit, packet, info, aino, largefilesize);
 }
 
+static bool filesys_replay_newfile_set_size(Unit *unit, Key *k, uae_s64 offset, int whence, bool limit32, uae_s64 *out_size)
+{
+	Key *k1;
+	uae_s64 target = offset;
+
+	if (whence == SEEK_CUR)
+		target = (uae_s64)k->file_pos + offset;
+	else if (whence == SEEK_END)
+		target = (uae_s64)k->replay_max_pos + offset;
+
+	if (target < 0)
+		return false;
+
+	for (k1 = unit->keys; k1; k1 = k1->next) {
+		if (k != k1 && k->aino == k1->aino) {
+			if ((uae_s64)k1->file_pos > target)
+				target = (uae_s64)k1->file_pos;
+		}
+	}
+
+	if (limit32 && target > MAXFILESIZE32_2G)
+		return false;
+
+	if ((uae_u64)target > k->replay_max_pos) {
+		static uae_u8 zeros[4096];
+		uae_u64 rem = (uae_u64)target - k->replay_max_pos;
+
+		if (key_seek(k, (uae_s64)k->replay_max_pos, SEEK_SET) < 0) {
+			key_seek(k, k->file_pos, SEEK_SET);
+			return false;
+		}
+		while (rem > 0) {
+			unsigned int chunk = rem > sizeof(zeros) ? (unsigned int)sizeof(zeros) : (unsigned int)rem;
+			unsigned int wrote = fs_write(k->fd, zeros, chunk);
+			if (wrote != chunk) {
+				key_seek(k, k->file_pos, SEEK_SET);
+				return false;
+			}
+			k->replay_max_pos += wrote;
+			rem -= wrote;
+		}
+	} else {
+		k->replay_max_pos = (uae_u64)target;
+		if (k->file_pos > k->replay_max_pos)
+			k->file_pos = k->replay_max_pos;
+	}
+
+	key_seek(k, k->file_pos, SEEK_SET);
+	*out_size = target;
+	return true;
+}
+
 /* For a nice example of just how contradictory documentation can be, see the
 * Autodoc for DOS:SetFileSize and the Packets.txt description of this packet...
 * This implementation tries to mimic the behaviour of the Kick 3.1 ramdisk
@@ -6015,7 +6124,7 @@ static void	action_set_file_size(TrapContext *ctx, Unit *unit, dpacket *packet)
 		PUT_PCK_RES2 (packet, ERROR_OBJECT_NOT_AROUND);
 		return;
 	}
-	if (filesys_host_writes_blocked() || k->aino->vfso) {
+	if (filesys_host_mutations_blocked() || k->aino->vfso) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -6030,6 +6139,17 @@ static void	action_set_file_size(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 	gui_flicker_led (UNIT_LED(unit), unit->unit, 1);
 	k->notifyactive = 1;
+	if (k->replay_newfile) {
+		uae_s64 new_size;
+		if (!filesys_replay_newfile_set_size(unit, k, (uae_s32)GET_PCK_ARG2 (packet), whence, true, &new_size)) {
+			PUT_PCK_RES1 (packet, DOS_TRUE);
+			PUT_PCK_RES2 (packet, ERROR_SEEK_ERROR);
+			return;
+		}
+		PUT_PCK_RES1 (packet, (uae_u32)new_size);
+		PUT_PCK_RES2 (packet, 0);
+		return;
+	}
 	/* If any open files have file pointers beyond this size, truncate only
 	 * so far that these pointers do not become invalid.  */
 	for (k1 = unit->keys; k1; k1 = k1->next) {
@@ -6042,6 +6162,14 @@ static void	action_set_file_size(TrapContext *ctx, Unit *unit, dpacket *packet)
 	/* Write one then truncate: that should give the right size in all cases.  */
 	fs_lseek (k->fd, offset, whence);
 	offset = fs_lseek (k->fd, 0, SEEK_CUR);
+	if (puae_execution_phase_is_replay() && key_filesize(k) == (uae_s64)offset) {
+		if (k->file_pos > offset)
+			k->file_pos = offset;
+		fs_lseek (k->fd, (off_t)k->file_pos, SEEK_SET);
+		PUT_PCK_RES1 (packet, offset);
+		PUT_PCK_RES2 (packet, 0);
+		return;
+	}
 	fs_write (k->fd, /* whatever */(uae_u8*)&k1, 1);
 	if (k->file_pos > offset)
 		k->file_pos = offset;
@@ -6119,7 +6247,7 @@ static void	action_delete_object(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 	TRACE((_T("ACTION_DELETE_OBJECT(0x%x,\"%s\")\n"), lock, bstr(ctx, unit, name)));
 
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -6182,7 +6310,7 @@ static void	action_set_date(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 	TRACE((_T("ACTION_SET_DATE(0x%x,\"%s\")\n"), lock, bstr(ctx, unit, name)));
 
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -6229,7 +6357,7 @@ static void	action_rename_object(TrapContext *ctx, Unit *unit, dpacket *packet)
 	TRACE((_T("ACTION_RENAME_OBJECT(0x%x,\"%s\","), lock1, bstr(ctx, unit, name1)));
 	TRACE((_T("0x%x,\"%s\")\n"), lock2, bstr(ctx, unit, name2)));
 
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -6336,7 +6464,7 @@ static void	action_rename_disk(TrapContext *ctx, Unit *unit, dpacket *packet)
 
 	TRACE((_T("ACTION_RENAME_DISK(\"%s\")\n"), bstr(ctx, unit, name)));
 
-	if (is_writeprotected(unit)) {
+	if (is_mutation_blocked(unit)) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -6576,7 +6704,7 @@ static void action_change_file_size64(TrapContext *ctx, Unit *unit, dpacket *pac
 		PUT_PCK64_RES2 (packet, ERROR_OBJECT_NOT_AROUND);
 		return;
 	}
-	if (filesys_host_writes_blocked()) {
+	if (filesys_host_mutations_blocked()) {
 		PUT_PCK64_RES1 (packet, DOS_FALSE);
 		PUT_PCK64_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -6584,6 +6712,17 @@ static void action_change_file_size64(TrapContext *ctx, Unit *unit, dpacket *pac
 
 	gui_flicker_led (UNIT_LED(unit), unit->unit, 1);
 	k->notifyactive = 1;
+	if (k->replay_newfile) {
+		uae_s64 new_size;
+		if (!filesys_replay_newfile_set_size(unit, k, offset, whence, false, &new_size)) {
+			PUT_PCK64_RES1 (packet, DOS_FALSE);
+			PUT_PCK64_RES2 (packet, ERROR_SEEK_ERROR);
+			return;
+		}
+		PUT_PCK64_RES1 (packet, DOS_TRUE);
+		PUT_PCK64_RES2 (packet, 0);
+		return;
+	}
 	/* If any open files have file pointers beyond this size, truncate only
 	* so far that these pointers do not become invalid.  */
 	for (k1 = unit->keys; k1; k1 = k1->next) {
@@ -6596,6 +6735,14 @@ static void action_change_file_size64(TrapContext *ctx, Unit *unit, dpacket *pac
 	/* Write one then truncate: that should give the right size in all cases.  */
 	fs_lseek (k->fd, offset, whence);
 	offset = key_seek(k, offset, whence);
+	if (puae_execution_phase_is_replay() && key_filesize(k) == offset) {
+		if (k->file_pos > offset)
+			k->file_pos = offset;
+		key_seek(k, k->file_pos, SEEK_SET);
+		PUT_PCK64_RES1 (packet, DOS_TRUE);
+		PUT_PCK64_RES2 (packet, 0);
+		return;
+	}
 	fs_write (k->fd, /* whatever */(uae_u8*)&k1, 1);
 	if (k->file_pos > offset)
 		k->file_pos = offset;
@@ -6674,7 +6821,7 @@ static void action_set_file_size64(TrapContext *ctx, Unit *unit, dpacket *packet
 		PUT_PCK_RES2 (packet, ERROR_OBJECT_NOT_AROUND);
 		return;
 	}
-	if (filesys_host_writes_blocked()) {
+	if (filesys_host_mutations_blocked()) {
 		PUT_PCK_RES1 (packet, DOS_FALSE);
 		PUT_PCK_RES2 (packet, ERROR_DISK_WRITE_PROTECTED);
 		return;
@@ -6682,6 +6829,17 @@ static void action_set_file_size64(TrapContext *ctx, Unit *unit, dpacket *packet
 
 	gui_flicker_led (UNIT_LED(unit), unit->unit, 1);
 	k->notifyactive = 1;
+	if (k->replay_newfile) {
+		uae_s64 new_size;
+		if (!filesys_replay_newfile_set_size(unit, k, offset, whence, false, &new_size)) {
+			PUT_PCK_RES1 (packet, DOS_FALSE);
+			PUT_PCK_RES2 (packet, ERROR_SEEK_ERROR);
+			return;
+		}
+		PUT_PCK_RES1 (packet, DOS_TRUE);
+		set_quadp(ctx, GET_PCK_ARG4(packet), new_size);
+		return;
+	}
 	/* If any open files have file pointers beyond this size, truncate only
 	* so far that these pointers do not become invalid.  */
 	for (k1 = unit->keys; k1; k1 = k1->next) {
@@ -6694,6 +6852,14 @@ static void action_set_file_size64(TrapContext *ctx, Unit *unit, dpacket *packet
 	/* Write one then truncate: that should give the right size in all cases.  */
 	fs_lseek (k->fd, offset, whence);
 	offset = key_seek(k, offset, whence);
+	if (puae_execution_phase_is_replay() && key_filesize(k) == offset) {
+		if (k->file_pos > offset)
+			k->file_pos = offset;
+		key_seek(k, k->file_pos, SEEK_SET);
+		PUT_PCK_RES1 (packet, DOS_TRUE);
+		set_quadp(ctx, GET_PCK_ARG4(packet), offset);
+		return;
+	}
 	fs_write (k->fd, /* whatever */(uae_u8*)&k1, 1);
 	if (k->file_pos > offset)
 		k->file_pos = offset;
@@ -9845,7 +10011,7 @@ static uae_u8 *restore_key (UnitInfo *ui, Unit *u, uae_u8 *src)
 	openmode = ((k->dosmode & A_FIBF_READ) == 0 ? O_WRONLY
 		: (k->dosmode & A_FIBF_WRITE) == 0 ? O_RDONLY
 		: O_RDWR);
-	if (openmode == O_RDWR && filesys_host_writes_blocked()) {
+	if (openmode == O_RDWR && filesys_host_mutations_blocked()) {
 		k->dosmode &= ~A_FIBF_WRITE;
 		openmode = O_RDONLY;
 	}
@@ -9873,7 +10039,7 @@ static uae_u8 *restore_key (UnitInfo *ui, Unit *u, uae_u8 *src)
 #else
 		if (!my_existsfile (pn)) {
 #endif
-			if (filesys_host_writes_blocked()) {
+			if (filesys_host_mutations_blocked()) {
 				write_log (_T("*** FS: Open file '%s' is missing on read-only host mount!\n"), p);
 			} else if (savedsize < 10 * 1024 * 1024) {
 				write_log (_T("*** FS: Open file '%s' is missing, creating dummy file!\n"), p);
@@ -10070,12 +10236,14 @@ static int recurse_aino (UnitInfo *ui, a_inode *a, int cnt, uae_u8 **dstp)
 static uae_u8 *save_key (uae_u8 *dst, Key *k)
 {
 	TCHAR *fn = getfullaname (k->aino);
+	uae_s64 fsize;
 	uae_u64 size;
 	save_u64 (k->uniq);
 	save_u32 ((uae_u32)k->file_pos);
 	save_u32 (k->createmode);
 	save_u32 (k->dosmode);
-	size = fs_fsize (k->fd);
+	fsize = key_filesize (k);
+	size = fsize >= 0 ? (uae_u64)fsize : 0;
 	save_u32 ((uae_u32)size);
 	save_u64 (k->aino->uniq);
 	save_string (fn);

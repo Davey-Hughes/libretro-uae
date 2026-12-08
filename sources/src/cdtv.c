@@ -1577,9 +1577,25 @@ static void cdtv_savecardmem (uae_u8 *p, int size)
 {
 	struct zfile *f;
 
-	if (!size || filesys_host_writes_blocked())
+	if (!size || filesys_host_mutations_blocked())
 		return;
 	cfgfile_resolve_path_out_load(currprefs.flashfile, flashfilepath, MAX_DPATH, PATH_ROM);
+	if (puae_execution_phase_is_replay()) {
+		f = zfile_fopen (flashfilepath, _T("rb"), ZFD_NORMAL);
+		if (f) {
+			uae_u8 *existing = xmalloc (uae_u8, size);
+			bool same = false;
+			if (existing) {
+				zfile_fseek (f, CDTV_NVRAM_SIZE, SEEK_SET);
+				same = zfile_fread (existing, 1, size, f) == (size_t)size
+					&& memcmp (existing, p, size) == 0;
+				xfree (existing);
+			}
+			zfile_fclose (f);
+			if (same)
+				return;
+		}
+	}
 	f = zfile_fopen (flashfilepath, _T("rb+"), ZFD_NORMAL);
 	if (!f)
 		return;
@@ -1592,13 +1608,13 @@ static void cdtv_battram_reset (void)
 {
 	struct zfile *f;
 	size_t v;
-	bool writes_blocked = filesys_host_writes_blocked();
+	bool mutations_blocked = filesys_host_mutations_blocked();
 
 	memset (cdtv_battram, 0, CDTV_NVRAM_SIZE);
 	cfgfile_resolve_path_out_load(currprefs.flashfile, flashfilepath, MAX_DPATH, PATH_ROM);
-	f = zfile_fopen (flashfilepath, writes_blocked ? _T("rb") : _T("rb+"), ZFD_NORMAL);
+	f = zfile_fopen (flashfilepath, mutations_blocked ? _T("rb") : _T("rb+"), ZFD_NORMAL);
 	if (!f) {
-		if (writes_blocked)
+		if (mutations_blocked)
 			return;
 		f = zfile_fopen (flashfilepath, _T("wb"), 0);
 		if (f) {
@@ -1608,9 +1624,20 @@ static void cdtv_battram_reset (void)
 		return;
 	}
 	v = zfile_fread (cdtv_battram, 1, CDTV_NVRAM_SIZE, f);
-	if (!writes_blocked && v < CDTV_NVRAM_SIZE)
+	if (!mutations_blocked && v < CDTV_NVRAM_SIZE)
 		zfile_fwrite (cdtv_battram + v, 1, CDTV_NVRAM_SIZE - v, f);
 	zfile_fclose (f);
+}
+
+static uae_u8 *cdtv_battram_spec_backup;
+
+void cdtv_speculative_discard(void)
+{
+	if (!cdtv_battram_spec_backup)
+		return;
+	memcpy(cdtv_battram, cdtv_battram_spec_backup, CDTV_NVRAM_SIZE);
+	xfree(cdtv_battram_spec_backup);
+	cdtv_battram_spec_backup = NULL;
 }
 
 void cdtv_battram_write (int addr, int v)
@@ -1623,9 +1650,30 @@ void cdtv_battram_write (int addr, int v)
 	gui_flicker_led (LED_MD, 0, 2);
 	if (cdtv_battram[offset] == v)
 		return;
+	if (puae_execution_phase_is_speculative()) {
+		if (!cdtv_battram_spec_backup) {
+			cdtv_battram_spec_backup = xmalloc(uae_u8, CDTV_NVRAM_SIZE);
+			if (cdtv_battram_spec_backup)
+				memcpy(cdtv_battram_spec_backup, cdtv_battram, CDTV_NVRAM_SIZE);
+		}
+		cdtv_battram[offset] = v;
+		return;
+	}
 	cdtv_battram[offset] = v;
 	if (filesys_host_writes_blocked())
 		return;
+	if (puae_execution_phase_is_replay()) {
+		f = zfile_fopen (flashfilepath, _T("rb"), ZFD_NORMAL);
+		if (f) {
+			uae_u8 cur = 0;
+			bool same;
+			zfile_fseek (f, offset, SEEK_SET);
+			same = zfile_fread (&cur, 1, 1, f) == 1 && cur == (uae_u8)v;
+			zfile_fclose (f);
+			if (same)
+				return;
+		}
+	}
 	f = zfile_fopen (flashfilepath, _T("rb+"), ZFD_NORMAL);
 	if (!f)
 		return;

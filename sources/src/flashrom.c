@@ -13,8 +13,8 @@
 
 #include "options.h"
 #include "zfile.h"
-#include "flashrom.h"
 #include "filesys.h"
+#include "flashrom.h"
 #include "memory.h"
 #include "newcpu.h"
 #include "debug.h"
@@ -317,18 +317,78 @@ typedef struct bitbang_i2c_interface {
 	int write_offset;
 	int addressbitmask;
 	uae_u8 *memory;
+	uae_u8 *spec_backup;
 	struct zfile *zf;
 
 	uae_u8(*read_func)(uae_u8 addr);
 	void(*write_func)(uae_u8 addr, uae_u8 v);
+	struct bitbang_i2c_interface *spec_next;
 } bitbang_i2c_interface;
+
+static struct bitbang_i2c_interface *eeprom_spec_head;
+
+static void eeprom_spec_snapshot(struct bitbang_i2c_interface *i2c)
+{
+	if (!i2c || !i2c->memory || i2c->size <= 0 || i2c->spec_backup)
+		return;
+	i2c->spec_backup = xmalloc(uae_u8, i2c->size);
+	if (!i2c->spec_backup)
+		return;
+	memcpy(i2c->spec_backup, i2c->memory, (size_t)i2c->size);
+	i2c->spec_next = eeprom_spec_head;
+	eeprom_spec_head = i2c;
+}
+
+static void eeprom_spec_unlink(struct bitbang_i2c_interface *i2c)
+{
+	struct bitbang_i2c_interface **pp = &eeprom_spec_head;
+	while (*pp) {
+		if (*pp == i2c) {
+			*pp = i2c->spec_next;
+			i2c->spec_next = NULL;
+			break;
+		}
+		pp = &(*pp)->spec_next;
+	}
+	xfree(i2c->spec_backup);
+	i2c->spec_backup = NULL;
+}
+
+void eeprom_speculative_discard_all(void)
+{
+	while (eeprom_spec_head) {
+		struct bitbang_i2c_interface *i2c = eeprom_spec_head;
+		eeprom_spec_head = i2c->spec_next;
+		i2c->spec_next = NULL;
+		if (i2c->spec_backup && i2c->memory && i2c->size > 0)
+			memcpy(i2c->memory, i2c->spec_backup, (size_t)i2c->size);
+		xfree(i2c->spec_backup);
+		i2c->spec_backup = NULL;
+	}
+}
 
 static void nvram_write (struct bitbang_i2c_interface *i2c, int offset, int len)
 {
-	if (i2c->zf && !filesys_host_writes_blocked()) {
-		zfile_fseek(i2c->zf, offset, SEEK_SET);
-		zfile_fwrite(i2c->memory + offset, len, 1, i2c->zf);
+	if (!i2c->zf || len <= 0)
+		return;
+	if (filesys_host_mutations_blocked())
+		return;
+	if (puae_execution_phase_is_replay()) {
+		uae_u8 *existing = xmalloc(uae_u8, len);
+		if (existing) {
+			size_t got;
+			bool same;
+			zfile_fseek(i2c->zf, offset, SEEK_SET);
+			got = zfile_fread(existing, 1, (size_t)len, i2c->zf);
+			same = got == (size_t)len && memcmp(existing, i2c->memory + offset, (size_t)len) == 0;
+			xfree(existing);
+			if (same)
+				return;
+		}
 	}
+	zfile_fseek(i2c->zf, offset, SEEK_SET);
+	zfile_fwrite(i2c->memory + offset, len, 1, i2c->zf);
+	zfile_fseek(i2c->zf, 0, SEEK_CUR);
 }
 
 static void bitbang_i2c_enter_stop(struct bitbang_i2c_interface *i2c)
@@ -463,6 +523,8 @@ int eeprom_i2c_set(void *fdv, int line, int level)
 			if (i2c->write_func) {
 				i2c->write_func(i2c->eeprom_addr, i2c->buffer);
 			} else {
+				if (puae_execution_phase_is_speculative())
+					eeprom_spec_snapshot(i2c);
 				i2c->memory[i2c->eeprom_addr] = i2c->buffer;
 				i2c->eeprom_addr = (i2c->eeprom_addr & ~(NVRAM_PAGE_SIZE - 1)) | (i2c->eeprom_addr + 1) & (NVRAM_PAGE_SIZE - 1);
 				gui_flicker_led(LED_MD, 0, 2);
@@ -582,6 +644,8 @@ void *i2c_new(uae_u8 device_address, int size, uae_u8 (*read_func)(uae_u8 addr),
 void eeprom_free(void *fdv)
 {
 	struct bitbang_i2c_interface *i2c = (bitbang_i2c_interface*)fdv;
+	if (i2c)
+		eeprom_spec_unlink(i2c);
 	xfree(i2c);
 }
 
@@ -658,7 +722,7 @@ void flash_free(void *fdv)
 	struct flashrom_data *fd = (struct flashrom_data*)fdv;
 	if (!fd)
 		return;
-	if (fd->zf && fd->modified && !filesys_host_writes_blocked()) {
+	if (fd->zf && fd->modified && !filesys_host_mutations_blocked()) {
 		if (fd->flags & FLASHROM_EVERY_OTHER_BYTE) {
 			zfile_fseek(fd->zf, (fd->flags & FLASHROM_EVERY_OTHER_BYTE_ODD) ? 1 : 0, SEEK_SET);
 			int last = fd->lastwriteoffset + 1;

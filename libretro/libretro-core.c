@@ -278,6 +278,66 @@ static retro_audio_sample_t audio_cb = NULL;
 static retro_audio_sample_batch_t audio_batch_cb = NULL;
 static retro_environment_t environ_cb = NULL;
 
+extern void disk_speculative_discard_all(void);
+extern void hdf_speculative_discard_all(void);
+extern void eeprom_speculative_discard_all(void);
+extern void arcadia_speculative_discard(void);
+#ifdef CDTV
+extern void cdtv_speculative_discard(void);
+extern void cdtvcr_speculative_discard(void);
+#endif
+
+int puae_execution_phase(void)
+{
+#ifdef RETRO_ENVIRONMENT_GET_EXECUTION_PHASE
+   enum retro_execution_phase phase = RETRO_EXECUTION_PHASE_RETAINED;
+   if (!environ_cb)
+      return RETRO_EXECUTION_PHASE_RETAINED;
+   if (!environ_cb(RETRO_ENVIRONMENT_GET_EXECUTION_PHASE, &phase))
+      return RETRO_EXECUTION_PHASE_RETAINED;
+   return (int)phase;
+#else
+   return 0;
+#endif
+}
+
+bool puae_execution_phase_is_speculative(void)
+{
+#ifdef RETRO_ENVIRONMENT_GET_EXECUTION_PHASE
+   int phase;
+   if (puae_save_readonly)
+      return false;
+   phase = puae_execution_phase();
+   return phase != RETRO_EXECUTION_PHASE_RETAINED
+      && phase != RETRO_EXECUTION_PHASE_REPLAY;
+#else
+   return false;
+#endif
+}
+
+bool puae_execution_phase_is_replay(void)
+{
+#ifdef RETRO_ENVIRONMENT_GET_EXECUTION_PHASE
+   if (puae_save_readonly)
+      return false;
+   return puae_execution_phase() == RETRO_EXECUTION_PHASE_REPLAY;
+#else
+   return false;
+#endif
+}
+
+static void puae_speculative_discard(void)
+{
+   disk_speculative_discard_all();
+   hdf_speculative_discard_all();
+   eeprom_speculative_discard_all();
+   arcadia_speculative_discard();
+#ifdef CDTV
+   cdtv_speculative_discard();
+   cdtvcr_speculative_discard();
+#endif
+}
+
 retro_input_state_t input_state_cb = NULL;
 void retro_set_input_state(retro_input_state_t cb) { input_state_cb = cb; }
 
@@ -616,7 +676,7 @@ static void upload_output_audio_buffer()
 static void floppy_open_redirect(int8_t drive)
 {
    /* Force check for redirected save disks and uncompress found gzs */
-   if (opt_floppy_write_redirect && !puae_save_readonly)
+   if (opt_floppy_write_redirect && !puae_save_readonly && !puae_execution_phase_is_speculative())
    {
       uint8_t i;
       uint8_t drive_i    = 0;
@@ -663,7 +723,7 @@ static void floppy_open_redirect(int8_t drive)
 
 static void floppy_close_redirect(int8_t drive)
 {
-   if (puae_save_readonly)
+   if (puae_save_readonly || puae_execution_phase_is_speculative())
       return;
    /* Force check for redirected save disks to remove unsaved */
    {
@@ -7652,6 +7712,7 @@ void retro_reset(void)
 static void retro_reset_hard(void)
 {
    request_reset_hard = false;
+   puae_speculative_discard();
 
    /* Ensure WHDLoad saves are written with write cache enabled */
    whdload_quitkey();
@@ -7678,6 +7739,7 @@ static void retro_reset_hard(void)
 static void retro_reset_soft(void)
 {
    request_reset_soft = false;
+   puae_speculative_discard();
    fake_ntsc = false;
    uae_reset(0, 0); /* hardreset, keyboardreset */
 }
@@ -8818,6 +8880,9 @@ static bool retro_update_av_info(void)
 void retro_run(void)
 {
    static uint8_t old_frame = 0;
+   bool speculative = puae_execution_phase_is_speculative();
+   if (!speculative)
+      puae_speculative_discard();
 
    /* Core options */
    bool updated = false;
@@ -9015,6 +9080,7 @@ bool retro_load_game(const struct retro_game_info *info)
 
 void retro_unload_game(void)
 {
+   puae_speculative_discard();
    /* Ensure WHDLoad saves are written with write cache enabled */
    whdload_quitkey();
 
@@ -9126,6 +9192,7 @@ bool retro_unserialize(const void *data_, size_t size)
             unsigned frame_counter = 0;
             unsigned max_frames    = 50;
 
+            puae_speculative_discard();
             zfile_fseek(retro_deserialize_file, 0, SEEK_SET);
             savestate_state = STATE_DORESTORE;
 
@@ -9154,6 +9221,7 @@ bool retro_unserialize(const void *data_, size_t size)
                frame_counter++;
             }
             libretro_runloop_active = true;
+            puae_speculative_discard();
 
             /* If the above while loop times out, then
              * everything is completely broken. We cannot

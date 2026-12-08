@@ -129,6 +129,22 @@ static int boot_read;
 #define	NVRAM_SIZE 0x4000
 
 static int nvwrite;
+static uae_u8 *arcadia_nvram_spec_backup;
+static int arcadia_nvwrite_spec_saved;
+static uae_u8 *alg_nvram_spec_backup;
+static int alg_modified_spec_saved;
+static uae_u8 *cubo_nvram_spec_backup;
+
+static void arcadia_spec_snapshot_arb(void)
+{
+	if (!puae_execution_phase_is_speculative() || !arbmemory || arcadia_nvram_spec_backup)
+		return;
+	arcadia_nvram_spec_backup = xmalloc(uae_u8, NVRAM_SIZE);
+	if (arcadia_nvram_spec_backup) {
+		memcpy(arcadia_nvram_spec_backup, arbmemory + nvram_offset, NVRAM_SIZE);
+		arcadia_nvwrite_spec_saved = nvwrite;
+	}
+}
 
 static int load_rom8 (const TCHAR *xpath, uae_u8 *mem, int extra, const TCHAR *ext, const TCHAR **exts)
 {
@@ -379,6 +395,7 @@ static void REGPARAM2 arb_lput (uaecptr addr, uae_u32 l)
 	addr -= arb_start & arb_mask;
 	addr &= arb_mask;
 	if (addr >= nvram_offset) {
+		arcadia_spec_snapshot_arb();
 		m = (uae_u32 *)(arbmemory + addr);
 		do_put_mem_long (m, l);
 		nvwrite++;
@@ -391,6 +408,7 @@ static void REGPARAM2 arb_wput (uaecptr addr, uae_u32 w)
 	addr -= arb_start & arb_mask;
 	addr &= arb_mask;
 	if (addr >= nvram_offset) {
+		arcadia_spec_snapshot_arb();
 		m = (uae_u16 *)(arbmemory + addr);
 		do_put_mem_word (m, w);
 		nvwrite++;
@@ -403,6 +421,7 @@ static void REGPARAM2 arb_bput (uaecptr addr, uae_u32 b)
 	addr -= arb_start & arb_mask;
 	addr &= arb_mask;
 	if (addr >= nvram_offset) {
+		arcadia_spec_snapshot_arb();
 		arbmemory[addr] = b;
 		nvwrite++;
 	}
@@ -455,10 +474,26 @@ int is_arcadia_rom (const TCHAR *path)
 static void nvram_write (void)
 {
 	TCHAR path[MAX_DPATH];
-	if (filesys_host_writes_blocked())
+	struct zfile *f;
+	if (filesys_host_mutations_blocked())
 		return;
 	cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
-	struct zfile *f = zfile_fopen (path, _T("rb+"), ZFD_NORMAL);
+	if (puae_execution_phase_is_replay()) {
+		f = zfile_fopen (path, _T("rb"), ZFD_NORMAL);
+		if (f) {
+			uae_u8 *existing = xmalloc(uae_u8, NVRAM_SIZE);
+			bool same = false;
+			if (existing) {
+				same = zfile_fread(existing, 1, NVRAM_SIZE, f) == NVRAM_SIZE
+					&& memcmp(existing, arbmemory + nvram_offset, NVRAM_SIZE) == 0;
+				xfree(existing);
+			}
+			zfile_fclose(f);
+			if (same)
+				return;
+		}
+	}
+	f = zfile_fopen (path, _T("rb+"), ZFD_NORMAL);
 	if (!f) {
 		f = zfile_fopen (path, _T("wb"), 0);
 		if (!f)
@@ -502,7 +537,7 @@ static void arcadia_vsync(void)
 		if (cnt > 0)
 			return;
 		cnt = 50;
-		if (!nvwrite)
+		if (!nvwrite || puae_execution_phase_is_speculative())
 			return;
 		nvram_write();
 		nvwrite = 0;
@@ -511,6 +546,8 @@ static void arcadia_vsync(void)
 
 void arcadia_unmap (void)
 {
+	xfree (arcadia_nvram_spec_backup);
+	arcadia_nvram_spec_backup = NULL;
 	xfree (arbmemory);
 	arbmemory = NULL;
 	arcadia_bios = NULL;
@@ -618,10 +655,26 @@ static uae_u8 picmatic_io, picmatic_ply;
 static void alg_nvram_write (void)
 {
 	TCHAR path[MAX_DPATH];
-	if (filesys_host_writes_blocked())
+	struct zfile *f;
+	if (filesys_host_mutations_blocked())
 		return;
 	cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
-	struct zfile *f = zfile_fopen (path, _T("rb+"), ZFD_NORMAL);
+	if (puae_execution_phase_is_replay()) {
+		f = zfile_fopen (path, _T("rb"), ZFD_NORMAL);
+		if (f) {
+			uae_u8 *existing = xmalloc(uae_u8, ALG_NVRAM_SIZE);
+			bool same = false;
+			if (existing) {
+				same = zfile_fread(existing, 1, ALG_NVRAM_SIZE, f) == ALG_NVRAM_SIZE
+					&& memcmp(existing, algmemory, ALG_NVRAM_SIZE) == 0;
+				xfree(existing);
+			}
+			zfile_fclose(f);
+			if (same)
+				return;
+		}
+	}
+	f = zfile_fopen (path, _T("rb+"), ZFD_NORMAL);
 	if (!f) {
 		f = zfile_fopen (path, _T("wb"), 0);
 		if (!f)
@@ -725,6 +778,13 @@ static void REGPARAM2 alg_bput (uaecptr addr, uae_u32 b)
 	addr &= ALG_NVRAM_MASK;
 	//write_log(_T("ALG BPUT %08X %04X %02X %08X\n"), addr2, addr, b & 255, M68K_GETPC);
 	if (algmemory[addr] != b) {
+		if (puae_execution_phase_is_speculative() && !alg_nvram_spec_backup) {
+			alg_nvram_spec_backup = xmalloc(uae_u8, ALG_NVRAM_SIZE);
+			if (alg_nvram_spec_backup) {
+				memcpy(alg_nvram_spec_backup, algmemory, ALG_NVRAM_SIZE);
+				alg_modified_spec_saved = algmemory_modified;
+			}
+		}
 		algmemory[addr] = b;
 		algmemory_modified = 100;
 	}
@@ -1250,7 +1310,7 @@ static void alg_vsync(void)
 	} else {
 		pausevideograb(1);
 	}
-	if (algmemory_modified > 0) {
+	if (algmemory_modified > 0 && !puae_execution_phase_is_speculative()) {
 		algmemory_modified--;
 		if (algmemory_modified == 0) {
 			alg_nvram_write();
@@ -1955,10 +2015,63 @@ extern struct zfile *cd32_flashfile;
 #define CUBO_NVRAM_SIZE 2048
 #define CUBO_RTC_SIZE 16
 
+static void cubo_spec_snapshot(void)
+{
+	if (!puae_execution_phase_is_speculative() || !cubo_nvram || cubo_nvram_spec_backup)
+		return;
+	cubo_nvram_spec_backup = xmalloc(uae_u8, CUBO_NVRAM_SIZE + CUBO_RTC_SIZE);
+	if (cubo_nvram_spec_backup)
+		memcpy(cubo_nvram_spec_backup, cubo_nvram, CUBO_NVRAM_SIZE + CUBO_RTC_SIZE);
+}
+
+static void cubo_flash_write(int offset, const uae_u8 *data, size_t len)
+{
+	if (!cd32_flashfile || filesys_host_mutations_blocked())
+		return;
+	if (puae_execution_phase_is_replay()) {
+		uae_u8 existing[CUBO_RTC_SIZE];
+		if (len <= sizeof(existing)) {
+			bool same;
+			zfile_fseek(cd32_flashfile, offset, SEEK_SET);
+			same = zfile_fread(existing, 1, len, cd32_flashfile) == len
+				&& memcmp(existing, data, len) == 0;
+			if (same)
+				return;
+		}
+	}
+	zfile_fseek(cd32_flashfile, offset, SEEK_SET);
+	zfile_fwrite((void*)data, 1, len, cd32_flashfile);
+	zfile_fseek(cd32_flashfile, 0, SEEK_CUR);
+}
+
+void arcadia_speculative_discard(void)
+{
+	if (arcadia_nvram_spec_backup) {
+		if (arbmemory)
+			memcpy(arbmemory + nvram_offset, arcadia_nvram_spec_backup, NVRAM_SIZE);
+		nvwrite = arcadia_nvwrite_spec_saved;
+		xfree(arcadia_nvram_spec_backup);
+		arcadia_nvram_spec_backup = NULL;
+	}
+	if (alg_nvram_spec_backup) {
+		memcpy(algmemory, alg_nvram_spec_backup, ALG_NVRAM_SIZE);
+		algmemory_modified = alg_modified_spec_saved;
+		xfree(alg_nvram_spec_backup);
+		alg_nvram_spec_backup = NULL;
+	}
+	if (cubo_nvram_spec_backup) {
+		if (cubo_nvram)
+			memcpy(cubo_nvram, cubo_nvram_spec_backup, CUBO_NVRAM_SIZE + CUBO_RTC_SIZE);
+		xfree(cubo_nvram_spec_backup);
+		cubo_nvram_spec_backup = NULL;
+	}
+}
+
 static void cubo_read_rtc(void)
 {
 	if (!cubo_nvram)
 		return;
+	cubo_spec_snapshot();
 	
 	uae_u8 *r = &cubo_nvram[CUBO_NVRAM_SIZE];
 	struct timeval tv;
@@ -2005,16 +2118,17 @@ static void cubo_read_rtc(void)
 
 	r[4] = (ct->tm_hour % 10) | ((ct->tm_hour / 10) << 4);
 
-	if (cd32_flashfile) {
-		zfile_fseek(cd32_flashfile, currprefs.cs_cd32nvram_size + CUBO_NVRAM_SIZE, SEEK_SET);
-		zfile_fwrite(r, 1, CUBO_RTC_SIZE, cd32_flashfile);
-	}
+	cubo_flash_write(currprefs.cs_cd32nvram_size + CUBO_NVRAM_SIZE, r, CUBO_RTC_SIZE);
 
 }
 
 static void cubo_rtc_write(uae_u8 addr, uae_u8 v)
 {
-	uae_u8 *r = &cubo_nvram[CUBO_NVRAM_SIZE];
+	uae_u8 *r;
+	if (!cubo_nvram)
+		return;
+	r = &cubo_nvram[CUBO_NVRAM_SIZE];
+	cubo_spec_snapshot();
 	addr &= CUBO_RTC_SIZE - 1;
 	if (addr == 0) {
 		if ((v & 0x40) && !(r[0] & 0x40)) {
@@ -2031,10 +2145,7 @@ static void cubo_rtc_write(uae_u8 addr, uae_u8 v)
 	}
 	write_log(_T("CUBO RTC write %08x %02x\n"), addr, v);
 
-	if (cd32_flashfile) {
-		zfile_fseek(cd32_flashfile, currprefs.cs_cd32nvram_size + CUBO_NVRAM_SIZE + addr, SEEK_SET);
-		zfile_fwrite(&v, 1, 1, cd32_flashfile);
-	}
+	cubo_flash_write(currprefs.cs_cd32nvram_size + CUBO_NVRAM_SIZE + addr, &v, 1);
 }
 static uae_u8 cubo_rtc_read(uae_u8 addr)
 {
@@ -2159,11 +2270,10 @@ static void REGPARAM2 cubo_put(uaecptr addr, uae_u32 v)
 			write_log(("CUBO_PUT NVRAM %08x %02x %08x\n"), addr, v, M68K_GETPC);
 #endif
 			if (cubo_nvram) {
-				cubo_nvram[offset] = v;
-				if (cd32_flashfile) {
-					zfile_fseek(cd32_flashfile, currprefs.cs_cd32nvram_size + offset, SEEK_SET);
-					zfile_fwrite(&v, 1, 1, cd32_flashfile);
-				}
+				uae_u8 b = (uae_u8)v;
+				cubo_spec_snapshot();
+				cubo_nvram[offset] = b;
+				cubo_flash_write(currprefs.cs_cd32nvram_size + offset, &b, 1);
 			}
 		}
 	} else if (addr == 0x0080000b) {

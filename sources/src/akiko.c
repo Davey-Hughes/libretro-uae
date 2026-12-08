@@ -204,10 +204,12 @@ extern uae_u8 *cubo_nvram;
 static void nvram_read (void)
 {
 	bool writes_blocked = false;
+	bool mutations_blocked;
 #ifdef __LIBRETRO__
 	extern bool puae_save_readonly;
 	writes_blocked = puae_save_readonly;
 #endif
+	mutations_blocked = filesys_host_mutations_blocked();
 	cubo_nvram = NULL;
 	zfile_fclose(cd32_flashfile);
 	cd32_flashfile = NULL;
@@ -232,7 +234,7 @@ static void nvram_read (void)
 	struct zfile *f;
 	cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
 	f = zfile_fopen (path, writes_blocked ? _T("rb") : _T("rb+"), ZFD_NORMAL);
-	if (!f && !writes_blocked)
+	if (!f && !mutations_blocked)
 		f = zfile_fopen (path, _T("wb+"), 0);
 	if (f) {
 		size_t size = zfile_fread(cd32_nvram, 1, currprefs.cs_cd32nvram_size, f);
@@ -241,8 +243,10 @@ static void nvram_read (void)
 		if (writes_blocked)
 			zfile_fclose(f);
 		else {
-			if (size < maxlen)
+			if (!mutations_blocked && size < maxlen) {
 				zfile_fwrite(cd32_nvram + size, 1, maxlen - size, f);
+				zfile_fseek(f, 0, SEEK_CUR);
+			}
 			cd32_flashfile = f;
 		}
 	}

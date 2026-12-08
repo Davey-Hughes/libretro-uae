@@ -133,6 +133,25 @@ STATIC_INLINE bool filesys_host_writes_blocked(void)
 #endif
 }
 
+#ifdef __LIBRETRO__
+extern bool puae_execution_phase_is_speculative(void);
+extern bool puae_execution_phase_is_replay(void);
+#else
+STATIC_INLINE bool puae_execution_phase_is_speculative(void)
+{
+	return false;
+}
+STATIC_INLINE bool puae_execution_phase_is_replay(void)
+{
+	return false;
+}
+#endif
+
+STATIC_INLINE bool filesys_host_mutations_blocked(void)
+{
+	return filesys_host_writes_blocked() || puae_execution_phase_is_speculative();
+}
+
 STATIC_INLINE bool hdf_is_readonly(const struct hardfiledata *hfd)
 {
 	return hfd->ci.readonly || filesys_host_writes_blocked();

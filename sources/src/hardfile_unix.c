@@ -589,9 +589,12 @@ static int hdf_write_2 (struct hardfiledata *hfd, void *buffer, uae_u64 offset, 
 					gui_message ("Harddrive\n%s\nblock zero write failed!", name);
 				xfree (tmp);
 			}
+		} else {
+			fflush (hfd->handle->h);
 		}
 	} else if (hfd->handle_valid == HDF_HANDLE_ZFILE) {
 		outlen = zfile_fwrite (hfd->cache, 1, len, hfd->handle->zf);
+		zfile_fseek (hfd->handle->zf, 0, SEEK_CUR);
 	}
 	return outlen;
 }

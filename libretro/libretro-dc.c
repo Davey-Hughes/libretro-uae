@@ -33,6 +33,7 @@ extern bool retro_disk_set_image_index(unsigned index);
 extern bool retro_disk_set_eject_state(bool ejected);
 extern bool opt_floppy_multidrive;
 extern bool puae_save_readonly;
+extern bool puae_execution_phase_is_speculative(void);
 extern char full_path[RETRO_PATH_MAX];
 extern void display_current_image(const char *image, bool inserted);
 
@@ -504,7 +505,7 @@ static bool dc_add_m3u_save_disk(
    /* Check gzipped save disk */
    if (!save_disk_exists)
    {
-      if (puae_save_readonly)
+      if (puae_save_readonly || puae_execution_phase_is_speculative())
       {
          size_t path_length = strlen(save_disk_path);
          if (path_length + sizeof(".gz") > sizeof(save_disk_path))
@@ -516,7 +517,7 @@ static bool dc_add_m3u_save_disk(
       save_disk_exists = path_is_valid(save_disk_path);
    }
 
-   if (file_check || (puae_save_readonly && !save_disk_exists))
+   if (file_check || ((puae_save_readonly || puae_execution_phase_is_speculative()) && !save_disk_exists))
       return save_disk_exists;
 
    /* ...if not, create a new one */

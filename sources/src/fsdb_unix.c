@@ -239,7 +239,7 @@ int fsdb_set_file_attrs (a_inode *aino)
     int mask = aino->amigaos_mode;
     int mode;
 
-    if (filesys_host_writes_blocked())
+    if (filesys_host_mutations_blocked())
 	return ERROR_DISK_WRITE_PROTECTED;
 
     if (stat (aino->nname, &statbuf) == -1)

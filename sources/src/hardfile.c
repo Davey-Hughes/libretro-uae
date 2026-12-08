@@ -767,8 +767,94 @@ int hdf_open (struct hardfiledata *hfd)
 	return v;
 }
 
+struct hdf_spec_entry {
+	struct hardfiledata *hfd;
+	uae_u64 offset;
+	int len;
+	uae_u8 *data;
+	struct hdf_spec_entry *next;
+};
+
+static struct hdf_spec_entry *hdf_spec_head;
+static struct hdf_spec_entry *hdf_spec_tail;
+
+static void hdf_spec_discard_hfd(struct hardfiledata *hfd)
+{
+	struct hdf_spec_entry **pp = &hdf_spec_head;
+	struct hdf_spec_entry *prev = NULL;
+
+	while (*pp) {
+		struct hdf_spec_entry *cur = *pp;
+		if (!hfd || cur->hfd == hfd) {
+			*pp = cur->next;
+			xfree(cur->data);
+			xfree(cur);
+		} else {
+			prev = cur;
+			pp = &cur->next;
+		}
+	}
+	hdf_spec_tail = prev;
+}
+
+void hdf_speculative_discard_all(void)
+{
+	hdf_spec_discard_hfd(NULL);
+}
+
+static bool hdf_spec_record(struct hardfiledata *hfd, uae_u64 offset, const void *buffer, int len)
+{
+	struct hdf_spec_entry *e;
+
+	if (len <= 0)
+		return true;
+	e = xcalloc(struct hdf_spec_entry, 1);
+	if (!e)
+		return false;
+	e->data = xmalloc(uae_u8, len);
+	if (!e->data) {
+		xfree(e);
+		return false;
+	}
+	e->hfd = hfd;
+	e->offset = offset;
+	e->len = len;
+	memcpy(e->data, buffer, (size_t)len);
+	if (hdf_spec_tail)
+		hdf_spec_tail->next = e;
+	else
+		hdf_spec_head = e;
+	hdf_spec_tail = e;
+	return true;
+}
+
+static void hdf_spec_overlay_read(struct hardfiledata *hfd, uae_u8 *buffer, uae_u64 offset, int len)
+{
+	struct hdf_spec_entry *e;
+	uae_u64 rend;
+
+	if (!hdf_spec_head || len <= 0)
+		return;
+	rend = offset + (uae_u64)len;
+	for (e = hdf_spec_head; e; e = e->next) {
+		uae_u64 eend;
+		uae_u64 start, end;
+		if (e->hfd != hfd)
+			continue;
+		eend = e->offset + (uae_u64)e->len;
+		if (eend <= offset || e->offset >= rend)
+			continue;
+		start = e->offset > offset ? e->offset : offset;
+		end = eend < rend ? eend : rend;
+		memcpy(buffer + (size_t)(start - offset),
+			e->data + (size_t)(start - e->offset),
+			(size_t)(end - start));
+	}
+}
+
 void hdf_close (struct hardfiledata *hfd)
 {
+	hdf_spec_discard_hfd(hfd);
 	hdf_flush_cache (hfd);
 	hdf_close_target (hfd);
 #ifdef WITH_CHD_HD
@@ -1127,14 +1213,14 @@ static int hdf_read2(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int
 		chd_file *cf = hard_disk_get_chd(chdf);
 		uae_u8 *buf = (uae_u8*)buffer;
 		int got = 0;
-		offset /= chdi->sectorbytes;
+		uae_u64 unit = offset / chdi->sectorbytes;
 		while (len > 0) {
-			if (cf->read_units(offset, buf) != CHDERR_NONE)
+			if (cf->read_units(unit, buf) != CHDERR_NONE)
 				break;
 			got += chdi->sectorbytes;
 			buf += chdi->sectorbytes;
 			len -= chdi->sectorbytes;
-			offset++;
+			unit++;
 		}
 		ret = got;
 	}
@@ -1144,6 +1230,7 @@ static int hdf_read2(struct hardfiledata *hfd, void *buffer, uae_u64 offset, int
 
 	if (ret <= 0)
 		return ret;
+	hdf_spec_overlay_read(hfd, (uae_u8*)buffer, offset, ret);
 	ret += extra;
 	return ret;
 }
@@ -1172,6 +1259,29 @@ static int hdf_write2(struct hardfiledata *hfd, void *buffer, uae_u64 offset, in
 		extra = (int)len2;
 	}
 	offset -= hfd->virtual_size;
+
+	if (puae_execution_phase_is_speculative()) {
+		if (hfd->ci.readonly || hfd->dangerous || currprefs.harddrive_read_only) {
+			if (error)
+				*error = 28;
+			return 0;
+		}
+		if (!hdf_spec_record(hfd, offset, buffer, len))
+			return 0;
+		return len + extra;
+	}
+
+	if (puae_execution_phase_is_replay() && len > 0) {
+		uae_u8 *existing = xmalloc(uae_u8, len);
+		if (existing) {
+			uae_u32 rerr = 0;
+			int rgot = hdf_read2(hfd, existing, offset + hfd->virtual_size, len, &rerr);
+			bool same = rgot == len && memcmp(existing, buffer, (size_t)len) == 0;
+			xfree(existing);
+			if (same)
+				return len + extra;
+		}
+	}
 
 	if (hfd->hfd_type == HFD_VHD_DYNAMIC)
 		ret = (int)vhd_write(hfd, buffer, offset, len);

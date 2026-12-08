@@ -1439,7 +1439,7 @@ static void x86_irq(int irq, bool state)
 void draco_free(void)
 {
 	if ((currprefs.cs_compatible == CP_DRACO || currprefs.cs_compatible == CP_CASABLANCA)
-		&& !filesys_host_writes_blocked()) {
+		&& !filesys_host_mutations_blocked()) {
 		TCHAR path[MAX_DPATH];
 		cfgfile_resolve_path_out_load(currprefs.flashfile, path, MAX_DPATH, PATH_ROM);
 		struct zfile *draco_flashfile = zfile_fopen(path, _T("wb"), ZFD_NORMAL);

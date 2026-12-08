@@ -109,13 +109,13 @@ static void cdtvcr_battram_reset (void)
 {
 	struct zfile *f;
 	size_t v;
-	bool writes_blocked = filesys_host_writes_blocked();
+	bool mutations_blocked = filesys_host_mutations_blocked();
 
 	memset (cdtvcr_ram, 0, CDTVCR_RAM_SIZE);
 	cfgfile_resolve_path_out_load(currprefs.flashfile, flashfilepath, MAX_DPATH, PATH_ROM);
-	f = zfile_fopen (flashfilepath, writes_blocked ? _T("rb") : _T("rb+"), ZFD_NORMAL);
+	f = zfile_fopen (flashfilepath, mutations_blocked ? _T("rb") : _T("rb+"), ZFD_NORMAL);
 	if (!f) {
-		if (writes_blocked)
+		if (mutations_blocked)
 			return;
 		f = zfile_fopen (flashfilepath, _T("wb"), 0);
 		if (f) {
@@ -125,9 +125,20 @@ static void cdtvcr_battram_reset (void)
 		return;
 	}
 	v = zfile_fread (cdtvcr_ram, 1, CDTVCR_RAM_SIZE, f);
-	if (!writes_blocked && v < CDTVCR_RAM_SIZE)
+	if (!mutations_blocked && v < CDTVCR_RAM_SIZE)
 		zfile_fwrite (cdtvcr_ram + v, 1, CDTVCR_RAM_SIZE - v, f);
 	zfile_fclose (f);
+}
+
+static uae_u8 *cdtvcr_ram_spec_backup;
+
+void cdtvcr_speculative_discard(void)
+{
+	if (!cdtvcr_ram_spec_backup)
+		return;
+	memcpy(cdtvcr_ram, cdtvcr_ram_spec_backup, CDTVCR_RAM_SIZE);
+	xfree(cdtvcr_ram_spec_backup);
+	cdtvcr_ram_spec_backup = NULL;
 }
 
 static void cdtvcr_battram_write (int addr, int v)
@@ -140,9 +151,30 @@ static void cdtvcr_battram_write (int addr, int v)
 	gui_flicker_led (LED_MD, 0, 2);
 	if (cdtvcr_ram[offset] == v)
 		return;
+	if (puae_execution_phase_is_speculative()) {
+		if (!cdtvcr_ram_spec_backup) {
+			cdtvcr_ram_spec_backup = xmalloc(uae_u8, CDTVCR_RAM_SIZE);
+			if (cdtvcr_ram_spec_backup)
+				memcpy(cdtvcr_ram_spec_backup, cdtvcr_ram, CDTVCR_RAM_SIZE);
+		}
+		cdtvcr_ram[offset] = v;
+		return;
+	}
 	cdtvcr_ram[offset] = v;
 	if (filesys_host_writes_blocked())
 		return;
+	if (puae_execution_phase_is_replay()) {
+		f = zfile_fopen (flashfilepath, _T("rb"), ZFD_NORMAL);
+		if (f) {
+			uae_u8 cur = 0;
+			bool same;
+			zfile_fseek (f, offset, SEEK_SET);
+			same = zfile_fread (&cur, 1, 1, f) == 1 && cur == (uae_u8)v;
+			zfile_fclose (f);
+			if (same)
+				return;
+		}
+	}
 	f = zfile_fopen (flashfilepath, _T("rb+"), ZFD_NORMAL);
 	if (!f)
 		return;
